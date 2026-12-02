@@ -24,7 +24,7 @@
     }
   ],
   // Its domain, baymutt.fsh.ba, is not declared here: a route would make `wrangler dev` answer
-  // every local request as that host. `scripts/deploy-worker.ts` passes it at deploy (`--domains`).
+  // every local request as that host. The `deploy` script (package.json) passes it (`--domains`).
   "workers_dev": false,
   "preview_urls": false,
   // Once a day: what has been in the bin for 30 days is removed for good (src/services/bin.ts).

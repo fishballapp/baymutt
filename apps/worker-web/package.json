@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "node scripts/assemble-assets.ts --allow-missing && wrangler d1 migrations apply baymutt --local && wrangler dev --port ${BAYMUTT_WORKER_PORT:-8790} --inspector-port ${BAYMUTT_WORKER_INSPECTOR_PORT:-9240} --var MODE:development --var DEV_ORIGIN:http://localhost:${BAYMUTT_WEB_PORT:-5183} --var BETTER_AUTH_SECRET:local-development-only-never-a-real-secret --var MAIL_SENDER:noreply@localhost --var FORWARD_EMAIL_ALIAS_PASSWORD:unused-in-development",
     "build": "pnpm -F @baymutt/site build && pnpm -F @baymutt/web build && node scripts/assemble-assets.ts",
-    "deploy": "pnpm -F @baymutt/varlock-plugin build && pnpm run build && varlock run -- node scripts/deploy-worker.ts",
+    "deploy": "pnpm -F @baymutt/varlock-plugin build && pnpm run build && varlock run --include-internal -- cf-deploy --domains baymutt.fsh.ba --migrate",
     "cf-typegen": "wrangler types",
     "test": "vitest run",
     "check:effect": "effect-tsgo diagnostics --project tsconfig.wrangler.json --format text"
@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
+    "@internal/cf-deploy": "workspace:*",
     "@internal/effect-api": "workspace:*",
     "@types/node": "catalog:",
     "varlock": "catalog:",

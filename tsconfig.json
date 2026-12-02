@@ -8,6 +8,7 @@
     { "path": "./apps/web" },
     { "path": "./apps/site" },
     { "path": "./apps/cli" },
+    { "path": "./internal/cf-deploy" },
     { "path": "./internal/cookie-consent" },
     { "path": "./internal/effect-api" },
     { "path": "./internal/effect-worker" },

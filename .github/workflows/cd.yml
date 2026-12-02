@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   # The landing page and the dashboard are built, then one `varlock run` loads the deploy's secrets,
-  # applies the D1 migrations and deploys the Worker (apps/worker-web/scripts/deploy-worker.ts). The
+  # applies the D1 migrations and deploys the Worker (`cf-deploy`, from apps/worker-web's `deploy` script). The
   # secrets are in baymutt itself: BAYMUTT_KEY, a secret of the `production` environment that only
   # main can deploy to, is a service account that reads the one environment they are in
   # (apps/worker-web/.env.schema). They load once, before the migration, since a migration can
