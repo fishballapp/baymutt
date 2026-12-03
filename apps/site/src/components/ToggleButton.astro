@@ -1,0 +1,18 @@
+---
+// An icon button with two faces and its tooltip: Reveal and Hide, Copy and Copied. The page's script
+// turns it (`data-on`) and renames it, so it shows only once that script runs.
+import type { ComponentProps } from 'astro/types';
+import Glyph from './Glyph.astro';
+
+type Props = {
+  label: string;
+  tooltip: string;
+  off: ComponentProps<typeof Glyph>['name'];
+  on: ComponentProps<typeof Glyph>['name'];
+  [data: `data-${string}`]: string | boolean;
+};
+
+const { label, tooltip, off, on, ...data } = Astro.props;
+---
+
+<span class="l-tip l-live"><button class="icon-btn" type="button" aria-label={label} {...data}><Glyph name={off} class="off" /><Glyph name={on} class="on" /></button><span class="tooltip" aria-hidden="true">{tooltip}</span></span>

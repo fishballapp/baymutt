@@ -1,0 +1,14 @@
+---
+// The four types of step an ask can hold, always in view above the example.
+import copy from '../landing-copy.json';
+---
+
+<dl class="l-types">
+  {copy.ask.types.map(({ name, actions, detail }) => (
+    <div>
+      <dt>{name}</dt>
+      <dd class="actions">{actions}</dd>
+      <dd class="detail" set:html={detail} />
+    </div>
+  ))}
+</dl>

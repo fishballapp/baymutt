@@ -2,14 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<!-- The share card: `.og` from the stylesheet, as design/og.html draws it. A file page cannot resolve
-     the stylesheet's package imports, so the face is loaded here. -->
+<!-- The share card: `.og` from the landing's stylesheet. A file page cannot resolve the dashboard
+     stylesheet's package imports, so the face is loaded here. -->
 <link rel="stylesheet" href="{{stylesheet}}" />
+<link rel="stylesheet" href="{{landing}}" />
 <style>
   @font-face { font-family: "Schibsted Grotesk Variable"; font-weight: 400 900; src: url("{{sans}}") format("woff2-variations"); }
 </style>
 </head>
 <body>
-<div class="og"><img src="{{scene}}" alt="" /><div><h1>Know why your agent wants it. <span class="muted">Hand it over in one paste.</span></h1><span class="btn lg primary">Create an account</span></div></div>
+<div class="og"><img src="{{scene}}" alt="" /><div><h1>{{headline}}</h1><span class="btn lg primary">{{action}}</span></div></div>
 </body>
 </html>

@@ -1,3 +1,4 @@
-/* The dashboard's own stylesheet: its tokens, faces, base and classes, so the landing and the app
-   are one world. The landing writes none of its own. */
+/* The dashboard's own stylesheet first (its tokens, faces, base and product classes), so the landing
+   and the app are one world; then what only the landing has. */
 @import "@baymutt/web/styles.css";
+@import "./landing.css";

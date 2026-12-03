@@ -3,8 +3,8 @@
 //
 // - public/favicon.png: the mark.
 // - public/apple-touch-icon.png: the mark on paper.
-// - public/og.png: 1200×630, the stylesheet's `.og` in scripts/og.html, rendered by the pinned
-//   headless shell at 2x.
+// - public/og.png: 1200×630, the landing stylesheet's `.og` in scripts/og.html with the hero's words,
+//   rendered by the pinned headless shell at 2x.
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { screenshotHtml } from '@internal/html-screenshot';
 import sharp from 'sharp';
+import copy from '../src/landing-copy.json' with { type: 'json' };
 
 const siteRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const mark = path.resolve(siteRoot, '../web/src/assets/mark.svg');
@@ -42,6 +43,14 @@ try {
       '{{stylesheet}}',
       pathToFileURL(path.resolve(siteRoot, '../web/src/styles/baymutt.css')).href,
     )
+    .replaceAll('{{landing}}', pathToFileURL(path.join(siteRoot, 'src/styles/landing.css')).href)
+    .replaceAll(
+      '{{headline}}',
+      copy.hero.headline
+        .map((line, i) => `<span${i === 0 ? '' : ' class="muted"'}>${line}</span>`)
+        .join(' '),
+    )
+    .replaceAll('{{action}}', copy.hero.action)
     .replaceAll('{{scene}}', pathToFileURL(path.join(siteRoot, 'src/assets/shore.webp')).href);
   const htmlPath = path.join(tmp, 'og.html');
   writeFileSync(htmlPath, html);

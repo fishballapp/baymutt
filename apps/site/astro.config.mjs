@@ -11,4 +11,6 @@ export default defineConfig({
   trailingSlash: 'never',
   build: { format: 'file' },
   integrations: [sitemap(), marketing()],
+  // The origin's policy is `script-src 'self'`, and Astro inlines a script under this limit.
+  vite: { build: { assetsInlineLimit: 0 } },
 });

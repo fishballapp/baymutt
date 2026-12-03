@@ -1,0 +1,24 @@
+---
+// What you do, beside what your agent does meanwhile.
+import copy from '../landing-copy.json';
+
+const { title, lede, you, agent, acts } = copy.wait;
+---
+
+<section class="l-section l-wrap" id="wait" aria-labelledby="wait-title">
+  <div class="l-sechead">
+    <h2 class="l-h2" id="wait-title">{title}</h2>
+    <p>{lede}</p>
+  </div>
+  <div class="l-acts">
+    <div class="who" aria-hidden="true"><span>{you}</span><span>{agent}</span></div>
+    <ol>
+      {acts.map(act => (
+        <li>
+          <h3>{act.title}</h3>
+          <p set:html={act.say} />
+        </li>
+      ))}
+    </ol>
+  </div>
+</section>

@@ -1,0 +1,53 @@
+---
+// One secret from both sides: as your browser holds it, and as the server stores it. Then where to
+// check it.
+import copy from '../landing-copy.json';
+import { SAMPLE_PASTE } from '../preview-ask.ts';
+
+const REPO = 'https://github.com/fishballapp/baymutt';
+/** What sealing adds to a value: the server sees the sealed size. */
+const SEAL_BYTES = 60;
+
+const { title, lede, encrypted, seen, limit } = copy.zeroKnowledge;
+const storedBytes = new TextEncoder().encode(SAMPLE_PASTE).length + SEAL_BYTES;
+---
+
+<section class="l-section l-wrap" id="zero-knowledge" aria-labelledby="zero-knowledge-title">
+  <div class="l-sechead">
+    <h2 class="l-h2" id="zero-knowledge-title">{title}</h2>
+    <p>{lede}</p>
+  </div>
+  <div class="l-sides">
+    <div>
+      <h3>{encrypted.title}</h3>
+      <p class="l-seen-in" id="specimen-browser">{encrypted.specimen}</p>
+      <dl class="l-seen" aria-labelledby="specimen-browser">
+        <dt>Environment</dt><dd><span class="org">acme/</span>billing/staging</dd>
+        <dt>Secret</dt><dd>STRIPE_SECRET_KEY</dd>
+        <dt>Value</dt><dd>{SAMPLE_PASTE}</dd>
+      </dl>
+      <ul class="l-facts">{encrypted.facts.map(fact => <li set:html={fact} />)}</ul>
+    </div>
+    <div>
+      <h3>{seen.title}</h3>
+      <p class="l-seen-in" id="specimen-server">{seen.specimen}</p>
+      <dl class="l-seen" aria-labelledby="specimen-server">
+        <dt>Environment</dt><dd>acme/<span class="mask" role="img" aria-label="encrypted">••••••••••</span></dd>
+        <dt>Secret</dt><dd><span class="mask" role="img" aria-label="encrypted">••••••••••</span></dd>
+        <dt>Value</dt><dd><span class="mask" role="img" aria-label="encrypted">••••••••••</span> {storedBytes} B, v1</dd>
+      </dl>
+      <ul class="l-facts">{seen.facts.map(fact => <li set:html={fact} />)}</ul>
+      <p class="l-limit">{limit}</p>
+    </div>
+  </div>
+  <div class="l-open">
+    <h3>{copy.openSource.title}</h3>
+    <div>
+      <p set:html={copy.openSource.say} />
+      <ul>
+        <li><a class="link" href={`${REPO}#how-it-keeps-values-from-the-host`}>{copy.openSource.sealing}</a></li>
+        <li><a class="link" href={REPO}>{copy.openSource.code}</a></li>
+      </ul>
+    </div>
+  </div>
+</section>

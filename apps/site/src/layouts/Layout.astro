@@ -1,4 +1,5 @@
 ---
+import sans from '@fontsource-variable/schibsted-grotesk/files/schibsted-grotesk-latin-wght-normal.woff2?url';
 import PageShell from '@internal/marketing/PageShell.astro';
 import '../styles/global.css';
 
@@ -26,6 +27,8 @@ const { title, description, ogImageAlt, structuredData } = Astro.props;
   fontHref={null}
   structuredData={structuredData}
 >
+  <!-- The first screen is set in this face: fetched with the page, its lines do not move. -->
+  <link slot="head" rel="preload" href={sans} as="font" type="font/woff2" crossorigin />
   <!-- The stylesheet sets the landing's type on `.l-body`, and the shared shell owns the body's classes. -->
   <div class="l-body"><slot /></div>
 </PageShell>

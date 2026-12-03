@@ -1,32 +1,99 @@
 {
-  "c1": "baymutt: a secret store for coding agents",
-  "c2": "A zero-knowledge secret store for people who run coding agents. See why your agent wants a secret before you approve, and hand over a new one in one paste.",
-  "c3": "GitHub",
-  "c4": "Sign in",
-  "c5": "A mutt sitting by a bay with a key in its mouth",
-  "c6": "baymutt is a secret store for coding agents. Your agent says what it needs and why. You approve, or paste a value only you can fetch.",
-  "c7": "Create an account",
-  "c8": "Free while in beta",
-  "c9": "How baymutt helps",
-  "c10": "Every ask says why",
-  "c11": "Each ask shows who is asking, why in the agent’s own words, and every step: what it would create, read or set, and until when. You approve or reject each step on one screen, knowing what you’re saying yes to.",
-  "c12": "One link, one paste",
-  "c13": "Some values only you can fetch, like a new API key. The usual way: copy it, open your secret store, find the right environment, add a secret, name it, paste. With baymutt, your agent fills in everything it can and sends you a link. You open it and paste.",
-  "c14": "Approve once, then carry on",
-  "c15": "Your agent asks, you approve, and that’s your part done. Its key reads what you approved, without coming back to you each time. A key only reads: a value is set by you, in your browser, when you approve the step that asks for it. The activity shows each read and each write.",
-  "c16": "Sealed on your side. Unreadable on ours.",
-  "c17": "Zero knowledge",
-  "c18": "Every value, and every environment and secret name, is sealed in your browser or on your computer before it is sent. baymutt never holds the keys, so it can’t read any of it.",
-  "c19": "How the sealing works, and what it doesn’t hide",
-  "c20": "Open source",
-  "c21": "The server, the dashboard and the CLI are public on GitHub under AGPL-3.0 and MIT, and this site deploys from that code. Read how the promise is kept instead of taking our word for it.",
-  "c22": "View the code on GitHub",
-  "c23": "Get started",
-  "c24": "Create an account",
-  "c25": "Free while in beta",
-  "c26": "Then install baymutt and log in where your agents run.",
-  "c27": "Made by",
-  "c28": "baymutt sounds like 秘密 (bei mat), the Cantonese word for secret.",
-  "c29": "GitHub",
-  "c30": "Sign in"
+  "meta": {
+    "title": "baymutt: a zero-knowledge secret store for coding agents",
+    "description": "A zero-knowledge secret store for people who run coding agents. Your agent sends one ordered ask with a reason and waits; you decide on one page and close the tab."
+  },
+  "links": { "github": "GitHub", "signIn": "Sign in" },
+  "hero": {
+    "headline": ["One ask, with a reason.", "Decide once.", "Your agent carries on."],
+    "alt": "A mutt sitting by a bay with a key in its mouth",
+    "lede": "baymutt is a zero-knowledge secret store for coding agents. Your agent bundles everything it needs into one ask and waits; you decide each step on one page and close the tab.",
+    "action": "Create an account",
+    "offer": "Free while in beta"
+  },
+  "ask": {
+    "title": "One ask for the whole task, with a reason",
+    "lede": "Instead of interrupting you one prompt at a time, an agent sends up to 20 ordered steps (up to 200 items) in one org. The ask carries a reason, any step can carry its own, and later steps can depend on earlier ones. You approve or reject each step whole, with an optional sealed note back.",
+    "types": [
+      {
+        "name": "Environments",
+        "actions": "Create, restore, delete",
+        "detail": "Later steps in the same ask can use environments an earlier step creates or restores. Deleted ones stay in the bin for 30 days."
+      },
+      {
+        "name": "Secrets",
+        "actions": "Propose, paste, generate, roll back, restore, delete",
+        "detail": "The agent proposes a value from a local file, env var, or <span class=\"code\">.env</span>, never in the ask or its transcript. You paste values only you have, with a sealed hint on where to find them. Your browser seals every write; keys never write."
+      },
+      {
+        "name": "Access",
+        "actions": "A new read-only key: an agent key or a service account",
+        "detail": "For the environments it names, until an end you accept or change. An agent key stays in a local key file, for 1 hour by default. A service account is piped straight into a command you see before you approve, never printed, with no end by default."
+      },
+      {
+        "name": "Change",
+        "actions": "Add to a key, give back, change when it ends",
+        "detail": "For a key the same CLI login asked for; the same key keeps working. Giving access back on its own takes effect at once, without waiting for you."
+      }
+    ]
+  },
+  "wait": {
+    "title": "Your agent does the waiting",
+    "lede": "You never copy a secret into chat, babysit per-command approval prompts, or go back to tell the agent it can retry.",
+    "you": "You",
+    "agent": "Your agent",
+    "acts": [
+      {
+        "title": "Open one link",
+        "say": "Your agent sends its ask in the background, hands you the link, and waits. An ask stays open for an hour. If the waiting process stops, <span class=\"code\">baymutt ask wait</span> picks up every decision and key with nothing lost."
+      },
+      {
+        "title": "Decide each step",
+        "say": "The waiting CLI gets each answer within seconds and checks each new key, local key change, and note cryptographically against what it asked, never taking our server’s word. An agent key stays ready in a local key file for <span class=\"code\">varlock run</span>; a service account key is piped straight into its command; a note opens only on that computer."
+      },
+      {
+        "title": "Close the tab",
+        "say": "Once every step is answered, the waiting command exits and your agent carries on by itself, reading only the environments you approved, until its key ends."
+      }
+    ]
+  },
+  "zeroKnowledge": {
+    "title": "Encrypted on your device. Unreadable on our server.",
+    "lede": "Your vault opens in your browser with a passkey or password, backed up by a recovery key. Values, names, hints, and notes are encrypted in your browser or CLI before anything leaves your computer.",
+    "encrypted": {
+      "title": "Encrypted before it leaves your device",
+      "specimen": "In your browser",
+      "facts": [
+        "<b>Every secret value</b>, across every version.",
+        "<b>Every environment name and secret name.</b>",
+        "<b>Proposed values, paste hints, and notes</b> between you and an agent.",
+        "<b>All vault and environment private keys</b>; passwords, recovery keys, and CLI or agent private keys are never sent at all.",
+        "<b>Read access itself.</b> Your browser encrypts an environment’s key directly to the key you approve, so our server cannot grant access on its own, a CLI login opens nothing, and a key can never widen its own access or write a value."
+      ]
+    },
+    "seen": {
+      "title": "What baymutt still sees",
+      "specimen": "Stored encrypted",
+      "facts": [
+        "<b>Account email, org names, and slugs</b>, counts of environments and secrets, encrypted value sizes, and version numbers.",
+        "<b>Timestamps</b>, and who did what in the activity log.",
+        "<b>Ask and step reasons, key names, and service-account commands.</b> They are stored readable, so never put a secret in a reason."
+      ]
+    },
+    "limit": "Revoking or expiring a key stops future reads. It cannot unread a value already read."
+  },
+  "openSource": {
+    "title": "Open source: check how it works",
+    "say": "The server, dashboard, and this page are published under AGPL-3.0, and the CLI, varlock plugin, and key code under MIT. <span class=\"code\">baymutt.fsh.ba</span> deploys directly from that repository.",
+    "sealing": "How the sealing works, and what it doesn’t hide",
+    "code": "View the code on GitHub"
+  },
+  "start": {
+    "label": "Get started",
+    "say": "Then install baymutt and log in where your agents run."
+  },
+  "footer": {
+    "madeBy": "Made by",
+    "name": "baymutt sounds like 秘密 (bei mat), the Cantonese word for secret."
+  }
 }

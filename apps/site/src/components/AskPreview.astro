@@ -1,0 +1,123 @@
+---
+// An example ask as the dashboard's ask page draws one, in the dashboard's own classes, and beside it
+// what the agent does with each answer. The markup is the whole ask, every step in order, and reads
+// without the script; scripts/landing.ts then opens one step at a time and lets a visitor answer it.
+import mark from '@baymutt/web/mark.svg?url';
+import { PROPOSED_BYTES, PROPOSED_VALUE, STEP_IDS, STEPS } from '../preview-ask.ts';
+import Address from './Address.astro';
+import PreviewStep from './PreviewStep.astro';
+import ToggleButton from './ToggleButton.astro';
+---
+
+<div class="l-try" id="try">
+  <div class="l-trybar">
+    <span class="l-live">Interactive simulation: sample data only. Decide a step to watch your agent respond.</span>
+    <span class="l-static">Example multi-step ask</span>
+    <button class="quiet l-live" type="button" data-reset data-off>Reset preview</button>
+  </div>
+
+  <div class="l-ask" role="group" aria-label="Example of an ask in baymutt">
+    <div class="dbar"><span class="dbar-org"><img src={mark} alt="" /><span>Acme</span></span></div>
+
+    <div class="decide" data-deciding>
+      <p class="ask"><b>Work laptop</b> asks you to decide 5 steps</p>
+      <h3 class="claim t-title">“ship the billing worker cutover”</h3>
+      <p class="vouch">Asked 3 minutes ago by Work laptop, a CLI login you approved 14 days ago. This ask expires in 57 minutes.</p>
+
+      <ol class="outline" aria-label="Steps of this ask">
+        {STEP_IDS.map((id, i) => (
+          <li><a class="outline-item" href={`#step-${i + 1}`}><span class="num">{i + 1}</span><span class="t">{STEPS[id].title}</span><span class="outline-word t-small">{STEPS[id].isAfterFirst && 'waits for step 1'}</span></a></li>
+        ))}
+      </ol>
+
+      <PreviewStep id="environments">
+        <div class="grants">
+          <ul>
+            <li><Address org="acme" path="billing/staging" /><span class="muted">create</span></li>
+            <li><Address org="acme" path="billing/legacy" /><span class="muted">restore</span></li>
+            <li><Address org="acme" path="billing/scratch" /><span class="muted">delete</span></li>
+          </ul>
+        </div>
+        <Fragment slot="makes">The environments are created as soon as you approve. Deleted environments go to the bin for 30 days.</Fragment>
+      </PreviewStep>
+
+      <PreviewStep id="secrets">
+        <div class="grants by-env">
+          <h5><Address org="acme" path="billing/staging" /> <span class="muted" data-made>step 1 creates it</span></h5>
+          <ul>
+            <li class="field" data-proposed>
+              <span class="line"><span class="code">SENTRY_DSN</span><span class="line-value muted"><span class="mask" role="img" aria-label="Value hidden">••••••••••</span><span data-size>{PROPOSED_BYTES} B</span><ToggleButton label="Reveal proposed value for SENTRY_DSN" tooltip="Reveal" off="eye" on="eyeSlash" data-reveal /></span></span>
+              <span class="secret-value" hidden><span class="value">{PROPOSED_VALUE}</span></span>
+            </li>
+            <li class="field" data-paste>
+              <label class="line" for="paste"><span class="code">STRIPE_SECRET_KEY</span><span class="muted">paste a value</span></label>
+              <input class="input mono l-live" id="paste" readonly autocomplete="off" aria-describedby="paste-hint" />
+              <span class="paste-foot"><span class="hint" id="paste-hint">Where to find it: Stripe dashboard, Developers, API keys</span><button class="quiet l-live" type="button" data-fill>Fill sample</button></span>
+            </li>
+            <li><span class="code">SESSION_SECRET</span><span class="muted">generate a value</span></li>
+          </ul>
+          <h5><Address org="acme" path="billing/production" /></h5>
+          <ul>
+            <li><span class="code">WEBHOOK_SECRET</span><span class="muted">roll back to version 3</span></li>
+            <li><span class="code">LEGACY_WEBHOOK_KEY</span><span class="muted">restore</span></li>
+            <li><span class="code">OLD_SANDBOX_TOKEN</span><span class="muted">delete</span></li>
+          </ul>
+        </div>
+        <Fragment slot="makes">Values are sealed in your browser. baymutt cannot read them.</Fragment>
+        <Fragment slot="then">You can approve when step 1 is approved and the value is pasted.</Fragment>
+      </PreviewStep>
+
+      <PreviewStep id="agentKey">
+        <div class="grants">
+          <h5>Read</h5>
+          <ul>
+            <li><Address org="acme" path="billing/staging" /><span class="muted" data-made>step 1 creates it</span></li>
+            <li><Address org="acme" path="billing/production" /></li>
+          </ul>
+        </div>
+        <Fragment slot="makes">The new key will be given to Work laptop. It can only read.</Fragment>
+        <Fragment slot="then">You can approve when step 1 creates <Address org="acme" path="billing/staging" />.</Fragment>
+      </PreviewStep>
+
+      <PreviewStep id="serviceAccount">
+        <div class="grants">
+          <h5>Read</h5>
+          <ul><li><Address org="acme" path="billing/production" /></li></ul>
+        </div>
+        <Fragment slot="makes">The new service account key can only read. Once approved, it is piped into <span class="code">gh secret set BAYMUTT_KEY -R acme/billing</span>; it is never shown or kept in a file.</Fragment>
+        <Fragment slot="then">The key can read these environments until it ends. A value already read cannot be unread. This key never expires.</Fragment>
+      </PreviewStep>
+
+      <PreviewStep id="change">
+        <div class="grants">
+          <h5>Already reads</h5>
+          <ul>
+            <li><Address org="acme" path="app/staging" /></li>
+            <li><Address org="acme" path="app/preview" /></li>
+          </ul>
+          <h5>Add read access</h5>
+          <ul><li><Address org="acme" path="billing/production" /></li></ul>
+          <h5>Give back access</h5>
+          <ul><li><Address org="acme" path="app/preview" /></li></ul>
+        </div>
+        <Fragment slot="makes">The key will have the access shown when you approve this step.</Fragment>
+        <Fragment slot="then">The key can read the added environments until it ends. Rejecting leaves the key exactly as it is.</Fragment>
+      </PreviewStep>
+    </div>
+
+    <div class="decide outcome" data-answered hidden>
+      <h3 class="t-title" tabindex="-1">Ask answered</h3>
+      <p data-sentence></p>
+      <ol class="outline" aria-label="Steps of this ask"></ol>
+      <button class="btn lg" type="button" data-reset>Reset preview</button>
+    </div>
+  </div>
+
+  <aside class="l-agent" aria-labelledby="agent-title">
+    <h3 id="agent-title">Meanwhile, your waiting agent</h3>
+    <p class="now l-live" data-now>Waiting for 5 steps</p>
+    <p class="next l-live" data-next>Each decision reaches your computer within seconds.</p>
+    <p class="next l-static">As you approve each step, your waiting agent verifies the decision on your computer within seconds: its agent key file is ready to use, the service account is piped into <span class="code">gh secret set</span>, any sealed note opens locally, and the agent continues its task by itself.</p>
+    <div class="l-live" aria-live="polite"><ol class="l-log" data-log></ol></div>
+  </aside>
+</div>

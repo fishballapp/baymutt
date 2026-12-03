@@ -1,0 +1,51 @@
+---
+// One step of the example ask: its heading and reason, what it names (the slot), then its answer.
+// The answer's controls show once the page's script runs.
+import { endLabel, STEP_IDS, STEPS, type StepId } from '../preview-ask.ts';
+import Address from './Address.astro';
+import Glyph from './Glyph.astro';
+
+type Props = { id: StepId };
+
+const { id } = Astro.props;
+const { title, reason, approve, isAfterFirst, ends } = STEPS[id];
+const place = STEP_IDS.indexOf(id) + 1;
+---
+
+<section class="step" data-step={id} aria-labelledby={`step-${place}`}>
+  <h4 class="step-title" id={`step-${place}`} tabindex="-1"><span class="muted num">{place}</span> {title}</h4>
+  {reason !== null && <p class="claim-sub">“{reason}”</p>}
+  <slot />
+  <div data-pending>
+    <p class="makes"><slot name="makes" /></p>
+    {ends !== null && (
+      <>
+        <p class="ends l-static"><span class="label">Ends</span><span>{endLabel(ends.asked, ends)}</span></p>
+        <div class="ends l-live">
+          <label class="label" for={`ends-${place}`}>Ends</label>
+          <span class="l-select">
+            <select class="select" id={`ends-${place}`} autocomplete="off">
+              {ends.options.map(end => <option value={end} selected={end === ends.asked}>{endLabel(end, ends)}</option>)}
+            </select>
+            <Glyph name="caretDown" />
+          </span>
+        </div>
+      </>
+    )}
+    {isAfterFirst && <p class="warnline" hidden>Step 1 was rejected, so <Address org="acme" path="billing/staging" /> is unavailable. This step can only be rejected.</p>}
+    <div class="step-answer l-live">
+      <button class:list={['btn lg', id === 'environments' ? 'danger' : 'primary']} type="button" data-approve>{approve}</button>
+      <button class="btn lg" type="button" data-reject>Reject</button>
+      <button class="quiet" type="button" data-add-note>Add a note</button>
+    </div>
+    {Astro.slots.has('then') && <p class="then" id={`then-${place}`}><slot name="then" /></p>}
+    <div class="field step-note" data-note hidden>
+      <label class="label" for={`note-${place}`}>Note to Work laptop</label>
+      <input class="input" id={`note-${place}`} autocomplete="off" aria-describedby={`note-hint-${place}`} />
+      <p class="hint" id={`note-hint-${place}`}>Sealed in your browser to Work laptop; baymutt cannot read it.</p>
+      <p class="error" id={`note-error-${place}`} role="alert"></p>
+    </div>
+  </div>
+  <p class="step-status" hidden></p>
+  <p class="step-said" hidden></p>
+</section>

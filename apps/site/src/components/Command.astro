@@ -1,8 +1,10 @@
 ---
-// A command line of the dashboard's `.cmd`. This page runs no script, so it has no Copy button.
+// A command line of the dashboard's `.cmd`, with its Copy once the page's script runs.
+import ToggleButton from './ToggleButton.astro';
+
 type Props = { command: string };
 
 const { command } = Astro.props;
 ---
 
-<div class="cmd"><span class="ps" aria-hidden="true">$</span><code>{command}</code></div>
+<div class="cmd"><span class="ps" aria-hidden="true">$</span><code>{command}</code><ToggleButton label={`Copy ${command}`} tooltip="Copy" off="copy" on="check" data-copy={command} /></div>

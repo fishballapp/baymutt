@@ -1,0 +1,800 @@
+/* biome-ignore-all lint/style/noDescendingSpecificity: each rule targets its own part; a later,
+   less specific selector here never meets an earlier one on the same element. */
+/* The landing page and the share card, on the dashboard's stylesheet: its tokens, space scale and
+   product classes come from there unchanged. This file adds the landing's larger type, its layout,
+   and the frame the example ask sits in.
+
+   One column below 60rem; from 60rem to 72rem the two columns tighten. */
+
+.l-body {
+  font-size: 17px;
+  line-height: 1.55;
+  /* The column every section's heading stands in, and the space after it: one edge for the hero's
+     words, each section's text and the agent's acts. */
+  --lead: 400px;
+  --gutter: 64px;
+}
+/* The parts below set their own `display`, which would win over the attribute. */
+.l-body [hidden] {
+  /* biome-ignore lint/complexity/noImportantStyles: `hidden` wins whatever the part's own display is. */
+  display: none !important;
+}
+/* Without its script the page is the whole ask with no control. The script marks the root once every
+   control works. */
+:root:not([data-preview="ready"]) .l-live,
+:root[data-preview="ready"] .l-static {
+  /* biome-ignore lint/complexity/noImportantStyles: as above, over each part's own display. */
+  display: none !important;
+}
+.l-body :is(p, dd, .l-facts li) {
+  text-wrap: pretty;
+}
+
+/* ----------------------------------------------------- header, footer, type */
+.l-wrap {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 0 48px;
+}
+.l-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 72px;
+}
+.l-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+.l-brand img {
+  width: 32px;
+  height: 32px;
+}
+.l-head nav {
+  display: flex;
+  gap: 24px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.l-foot {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 24px;
+  padding-bottom: 40px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.l-foot nav {
+  display: flex;
+  gap: 20px;
+}
+/* Each section after the hero sets the 112 above itself. */
+.l-section {
+  padding-top: 112px;
+}
+.l-h2 {
+  font-size: 44px;
+  line-height: 1.06;
+  letter-spacing: -0.032em;
+}
+.l-sechead,
+.l-open,
+.l-acts .who,
+.l-acts li {
+  display: grid;
+  grid-template-columns: var(--lead) minmax(0, 1fr);
+  gap: var(--gutter);
+}
+.l-sechead {
+  align-items: start;
+}
+.l-sechead > p {
+  max-width: 36rem;
+  padding-top: 4px;
+  color: var(--muted);
+}
+.l-cta.btn {
+  height: 52px;
+  padding: 0 24px;
+  font-size: 17px;
+}
+.l-offer {
+  margin-top: 12px;
+  font-size: 15px;
+  color: var(--muted);
+}
+
+/* --------------------------------------------------------------------- hero */
+.l-hero {
+  display: grid;
+  grid-template-columns: var(--lead) minmax(0, 1fr);
+  gap: var(--gutter);
+  align-items: center;
+  padding-top: 64px;
+  padding-bottom: 48px;
+}
+.l-mutt img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+/* Each sentence of the headline on its own line, on the page and on the share card. */
+.l-hero h1 span,
+.og h1 span {
+  display: block;
+}
+.l-hero h1,
+.og h1 {
+  font-size: 56px;
+  line-height: 1.04;
+  letter-spacing: -0.035em;
+}
+.l-lede {
+  max-width: 35rem;
+  margin: 24px 0 32px;
+  font-size: 20px;
+  line-height: 1.5;
+}
+
+/* ----------------------------------------------- the four types of step */
+.l-types {
+  margin-top: 48px;
+}
+/* The third column starts on the page's second edge. */
+.l-types > div {
+  display: grid;
+  grid-template-columns: 152px calc(var(--lead) + var(--gutter) - 152px - 64px) minmax(0, 1fr);
+  gap: 32px;
+  align-items: baseline;
+  padding: 20px 0;
+}
+.l-types > div + div {
+  border-top: 1px solid var(--line);
+}
+.l-types dt {
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+.l-types .actions {
+  line-height: 1.45;
+}
+.l-types .detail {
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* -------------------------------------- the example ask, the agent beside it */
+.l-try {
+  display: grid;
+  grid-template-columns: 576px minmax(0, 1fr);
+  column-gap: var(--gutter);
+  align-items: start;
+  margin-top: 64px;
+}
+.l-trybar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 32px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.l-trybar .quiet {
+  flex: none;
+  font-size: 13px;
+}
+/* Its place is kept, so the caption does not rewrap when it shows. */
+.l-trybar [data-off] {
+  visibility: hidden;
+}
+.l-ask {
+  grid-column: 1;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.l-ask .dbar {
+  padding: 0 32px;
+}
+.l-ask .decide {
+  max-width: none;
+  padding: 12px 32px 32px;
+}
+.l-ask .vouch {
+  margin-top: 12px;
+}
+.l-ask .outline {
+  margin: 24px -8px 0;
+}
+.l-ask a.outline-item:hover {
+  background: var(--sunken);
+  color: var(--foreground);
+}
+.l-ask .step {
+  margin-top: 32px;
+}
+:root:not([data-preview="ready"]) .l-ask .step + .step {
+  margin-top: 64px;
+}
+/* The real page's h1, h2 and h3 are h3, h4 and h5 here: the same roles in this page's outline. */
+.l-ask .step-title {
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.l-ask .step-title,
+.l-ask .t-title {
+  scroll-margin-top: 24px;
+}
+.l-ask .grants h5 {
+  margin: 20px 0 4px;
+  font-size: 15px;
+  line-height: 1.5;
+  font-weight: 600;
+}
+.l-ask .grants h5:first-child {
+  margin-top: 0;
+}
+.l-ask .grants h5 .muted {
+  font-weight: 400;
+}
+/* Two environments of three secrets each: the gap says where one stops. */
+.l-ask .grants.by-env h5:not(:first-child) {
+  margin-top: 32px;
+}
+/* The icon button is taller than the line: it takes the line's own padding, not more. */
+.l-ask .grants li.field:has(.icon-btn) {
+  min-height: 39px;
+  padding-block: 3px;
+}
+.l-ask .line:has(.icon-btn) {
+  align-items: center;
+}
+.l-ask .secret-value {
+  padding-bottom: 5px;
+}
+.l-ask .paste-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+.l-ask .paste-foot .quiet {
+  flex: none;
+  font-size: 13px;
+}
+.l-ask p.ends {
+  margin-top: 20px;
+}
+/* The platform's select in the look of `.select`: the page has no component library. */
+.l-select {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
+.l-select .select {
+  appearance: none;
+  padding-right: 40px;
+  font-family: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-overflow: ellipsis;
+}
+.l-select .select:hover {
+  border-color: var(--muted);
+}
+.l-select option {
+  background: var(--surface);
+  color: var(--foreground);
+}
+.l-select .gl {
+  position: absolute;
+  top: calc(50% - 8px);
+  right: 12px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.l-select .select:disabled + .gl {
+  opacity: 0.45;
+}
+.l-ask .outcome .outline {
+  margin-inline: -8px;
+}
+.l-ask .outcome .step-said {
+  margin: 0;
+  padding: 0 8px 8px 29px;
+  font-size: 13px;
+}
+
+/* An icon button's two faces, and its tooltip. */
+.l-tip {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.l-tip .icon-btn[data-on] .off,
+.l-tip .icon-btn:not([data-on]) .on {
+  display: none;
+}
+.l-tip .tooltip {
+  position: absolute;
+  z-index: var(--layer-tooltip);
+  bottom: calc(100% + 4px);
+  left: 50%;
+  translate: -50%;
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+@media (hover: hover) {
+  .l-tip:hover .tooltip {
+    opacity: 1;
+    visibility: visible;
+    transition-delay: 400ms;
+  }
+}
+.l-tip:has(:focus-visible) .tooltip,
+.l-tip:has(.copied) .tooltip {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+/* The agent's side stays beside the step you are on. */
+.l-agent {
+  grid-column: 2;
+  grid-row: 2;
+  position: sticky;
+  top: 40px;
+  padding-top: 16px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.l-agent h3 {
+  font-weight: 400;
+  color: var(--muted);
+}
+.l-agent .now {
+  margin-top: 4px;
+  font-size: 28px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.l-agent .next {
+  margin-top: 8px;
+  color: var(--muted);
+}
+.l-log {
+  margin-top: 24px;
+}
+.l-log li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 0;
+  color: var(--muted);
+}
+.l-log li + li {
+  border-top: 1px solid var(--line);
+}
+.l-log .said {
+  margin-top: 4px;
+}
+
+/* --------------------------------------- the wait: your acts, the agent's */
+.l-acts {
+  margin-top: 64px;
+}
+.l-acts .who,
+.l-acts li {
+  align-items: baseline;
+}
+.l-acts .who {
+  font-size: 15px;
+  color: var(--muted);
+}
+.l-acts li {
+  margin-top: 48px;
+}
+.l-acts li:first-child {
+  margin-top: 12px;
+}
+.l-acts h3 {
+  font-size: 36px;
+  line-height: 1.1;
+  letter-spacing: -0.028em;
+}
+.l-acts li p {
+  max-width: 35rem;
+}
+/* A short command in a sentence stays in one piece. */
+.l-acts .code,
+.l-agent .next .code {
+  white-space: nowrap;
+}
+
+/* --------------------------------- zero-knowledge: one secret, both sides */
+.l-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 64px;
+  margin-top: 64px;
+}
+.l-sides h3 {
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.l-seen-in {
+  margin-top: 24px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.l-seen {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 8px 16px;
+  align-items: baseline;
+  margin-top: 8px;
+}
+.l-seen dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+.l-seen dd {
+  font-family: var(--mono);
+  font-size: 20px;
+  line-height: 1.5;
+  font-weight: 450;
+  letter-spacing: -0.01em;
+}
+.l-seen .org {
+  color: var(--muted);
+}
+.l-seen .mask {
+  font-weight: 800;
+}
+.l-facts {
+  margin-top: 32px;
+  font-size: 15px;
+}
+.l-facts li {
+  padding: 12px 0;
+  color: var(--muted);
+}
+.l-facts li + li {
+  border-top: 1px solid var(--line);
+}
+.l-limit {
+  margin-top: 24px;
+  font-size: 15px;
+}
+.l-open {
+  align-items: baseline;
+  margin-top: 64px;
+}
+.l-open h3 {
+  font-size: 28px;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.l-open p {
+  max-width: 35rem;
+  color: var(--muted);
+}
+.l-open ul {
+  margin-top: 12px;
+}
+.l-open li {
+  padding: 4px 0;
+}
+
+/* -------------------------------------------------------------------- close */
+.l-close {
+  padding-bottom: 112px;
+  text-align: center;
+}
+/* The one place a developer sees how to start: under the closing button, quiet. */
+.l-start {
+  display: inline-grid;
+  justify-items: start;
+  margin-top: 48px;
+  text-align: left;
+}
+.l-start > p {
+  font-size: 15px;
+  color: var(--muted);
+}
+.l-start .cmd {
+  min-height: 36px;
+  margin-top: 4px;
+  font-size: 17px;
+}
+.l-start .cmd:first-of-type {
+  margin-top: 8px;
+}
+
+/* ------------------------------------------------- two columns, tighter */
+@media (min-width: 60rem) and (max-width: 71.99rem) {
+  .l-body {
+    --lead: 340px;
+    --gutter: 48px;
+  }
+  .l-hero h1 {
+    font-size: 46px;
+  }
+  .l-h2 {
+    font-size: 36px;
+  }
+  .l-types > div {
+    grid-template-columns: 136px calc(var(--lead) + var(--gutter) - 136px - 48px) minmax(0, 1fr);
+    gap: 24px;
+  }
+  .l-try {
+    column-gap: 40px;
+    grid-template-columns: minmax(0, 576px) minmax(240px, 1fr);
+  }
+  .l-acts h3 {
+    font-size: 28px;
+  }
+  .l-seen dd {
+    font-size: 17px;
+  }
+}
+
+/* --------------------------------------------------------------- one column */
+@media (max-width: 59.99rem) {
+  .l-wrap {
+    padding: 0 20px;
+  }
+  .l-head {
+    height: 60px;
+  }
+  .l-head nav,
+  .l-foot nav {
+    gap: 16px;
+  }
+  /* Every target is 44 or more. */
+  .l-brand {
+    min-height: 44px;
+  }
+  .l-head nav a,
+  .l-foot nav a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .l-foot {
+    align-items: center;
+  }
+  /* Inline padding grows the target and leaves the line where it is. */
+  .l-foot .link {
+    padding-block: 15px;
+  }
+  .l-section {
+    padding-top: 64px;
+  }
+  .l-h2 {
+    font-size: 32px;
+    line-height: 1.1;
+  }
+  .l-sechead,
+  .l-open,
+  .l-acts li,
+  .l-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .l-sechead {
+    gap: 12px;
+  }
+
+  .l-hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+    padding-top: 4px;
+    padding-bottom: 0;
+  }
+  .l-mutt img {
+    width: 220px;
+  }
+  .l-hero h1 {
+    font-size: min(36px, 8.4vw);
+  }
+  .l-lede {
+    margin: 12px 0 24px;
+    font-size: 17px;
+  }
+  .l-hero .btn,
+  .l-close .btn {
+    width: 100%;
+  }
+  .l-offer {
+    text-align: center;
+  }
+
+  .l-types {
+    margin-top: 24px;
+  }
+  .l-types > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding: 16px 0;
+  }
+
+  /* The ask takes the whole width, so its lines get the room they have on the real page. */
+  .l-try {
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 32px;
+  }
+  .l-trybar {
+    justify-content: space-between;
+    min-height: 44px;
+  }
+  .l-ask {
+    margin-inline: -20px;
+    border-inline: 0;
+    border-radius: 0;
+  }
+  .l-ask .dbar {
+    padding: 0 20px;
+  }
+  .l-ask .decide {
+    padding: 4px 20px 24px;
+  }
+  .l-ask .outline-item {
+    min-height: 44px;
+    padding-block: 11px;
+  }
+  .l-ask .quiet,
+  .l-trybar .quiet,
+  .l-ask .select,
+  .l-ask .input {
+    min-height: 44px;
+  }
+  .l-ask .icon-btn,
+  .l-start .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .l-ask .icon-btn {
+    margin-right: -12px;
+  }
+  .l-ask .grants li.field:has(.icon-btn) {
+    padding-block: 0;
+  }
+  .l-ask .secret-value {
+    padding-bottom: 12px;
+  }
+
+  /* What the agent does follows the ask, in the page's flow. */
+  .l-agent {
+    grid-column: 1;
+    grid-row: auto;
+    position: static;
+    padding-top: 24px;
+  }
+  .l-agent .now {
+    font-size: 24px;
+  }
+  .l-log {
+    margin-top: 12px;
+  }
+
+  .l-acts {
+    margin-top: 32px;
+  }
+  .l-acts .who {
+    display: none;
+  }
+  .l-acts li {
+    gap: 8px;
+    margin-top: 32px;
+  }
+  .l-acts li:first-child {
+    margin-top: 0;
+  }
+  .l-acts h3 {
+    font-size: 24px;
+    letter-spacing: -0.02em;
+  }
+  .l-acts li p {
+    color: var(--muted);
+  }
+
+  .l-sides {
+    gap: 48px;
+    margin-top: 32px;
+  }
+  .l-seen-in {
+    margin-top: 12px;
+  }
+  .l-seen {
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 4px 12px;
+  }
+  .l-seen dd {
+    font-size: 14px;
+  }
+  .l-facts {
+    margin-top: 16px;
+  }
+  .l-open {
+    gap: 12px;
+    margin-top: 48px;
+  }
+  .l-open h3 {
+    font-size: 24px;
+  }
+  .l-open li {
+    padding: 0;
+  }
+  .l-open .link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .l-close {
+    padding-bottom: 64px;
+  }
+  .l-start {
+    margin-top: 40px;
+  }
+  .l-start .cmd {
+    min-height: 44px;
+    font-size: 14px;
+  }
+}
+/* The dashboard's phone stacks Ends, its select the full row. */
+@media (max-width: 47.99rem) {
+  .l-select {
+    display: flex;
+  }
+}
+
+/* ------------------------------------------------------- the share card */
+/* `public/og.png`: one 1200×630 frame in the light scheme. */
+.og {
+  color: var(--foreground);
+  width: 1200px;
+  height: 630px;
+  display: grid;
+  grid-template-columns: 424px 1fr;
+  gap: 48px;
+  align-items: center;
+  padding: 0 64px;
+  background: var(--background);
+  color-scheme: light;
+}
+.og img {
+  width: 424px;
+  height: 424px;
+  display: block;
+}
+.og .btn {
+  margin-top: 32px;
+}
