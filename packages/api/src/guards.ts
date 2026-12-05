@@ -1,7 +1,13 @@
 // A caller is the owner (the dashboard's session cookie) or a credential, a CLI login or a service
 // account (its bearer). One that doesn't verify is refused, never downgraded.
 
-import { coded, ErrorMessageSchema } from '@internal/effect-api';
+import {
+  BetterAuthSessionSecurity,
+  coded,
+  ErrorMessageSchema,
+  InvalidRequestError,
+  UnauthorizedError,
+} from '@internal/effect-api';
 import * as Context from 'effect/Context';
 import * as HttpApiMiddleware from 'effect/http-api/HttpApiMiddleware';
 import * as HttpApiSecurity from 'effect/http-api/HttpApiSecurity';
@@ -9,30 +15,14 @@ import * as OpenApi from 'effect/http-api/OpenApi';
 import type * as Redacted from 'effect/Redacted';
 import * as Schema from 'effect/Schema';
 
+export { InvalidRequestError, UnauthorizedError } from '@internal/effect-api';
+
 export const CredentialSecurity = HttpApiSecurity.bearer.pipe(
   HttpApiSecurity.annotate(
     OpenApi.Description,
     'A CLI login’s or service account’s bearer (`Authorization: Bearer baymutt_<credentialId>_<secret>`), derived from its key.',
   ),
 );
-
-// The Worker pins Better Auth to its `__Secure-` cookie name in every environment.
-export const SessionSecurity = HttpApiSecurity.apiKey({
-  in: 'cookie',
-  key: '__Secure-better-auth.session_token',
-}).pipe(HttpApiSecurity.annotate(OpenApi.Description, 'The dashboard’s session cookie.'));
-
-export class InvalidRequestError extends Schema.TaggedError<InvalidRequestError>()(
-  'InvalidRequestError',
-  { message: ErrorMessageSchema },
-  { httpApiStatus: 400 },
-) {}
-
-export class UnauthorizedError extends Schema.TaggedError<UnauthorizedError>()(
-  'UnauthorizedError',
-  { message: ErrorMessageSchema },
-  { httpApiStatus: 401 },
-) {}
 
 /** The session is real, and has not set its vault up yet. */
 export class AccountRequiredError extends Schema.TaggedError<AccountRequiredError>()(
@@ -114,7 +104,7 @@ export class Credentials extends HttpApiMiddleware.Service<
   { provides: CurrentCredential }
 >()('@baymutt/api/Credentials', {
   error: coded(UnauthorizedError),
-  security: { credential: CredentialSecurity, session: SessionSecurity },
+  security: { credential: CredentialSecurity, session: BetterAuthSessionSecurity },
 }) {}
 
 /** The owner with the vault open (a locked session may only read), or a credential of an account. */

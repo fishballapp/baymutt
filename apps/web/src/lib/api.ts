@@ -5,13 +5,11 @@ import { Api, VAULT_PROOF_HEADER } from '@baymutt/api';
 import * as Effect from 'effect/Effect';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
-import * as HttpClientError from 'effect/http/HttpClientError';
 import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import * as Layer from 'effect/Layer';
 import * as Predicate from 'effect/Predicate';
 import * as Atom from 'effect/reactivity/Atom';
 import * as AtomHttpApi from 'effect/reactivity/AtomHttpApi';
-import * as Schema from 'effect/Schema';
 
 // No request carries `b3` / `traceparent`: the dashboard exports no traces.
 Atom.runtime.addGlobalLayer(Layer.succeed(HttpClient.TracerPropagationEnabled, false));
@@ -55,15 +53,3 @@ export class ApiClient extends AtomHttpApi.Service<ApiClient>()('@baymutt/web/Ap
   }),
   transformResponse: toSignInWhenUnauthorized,
 }) {}
-
-// A lost connection or a response that fails its schema is a fault, so it dies. A view then shows
-// an error's `message` only when the API sent it, and its own fallback for anything else.
-export const faultsAsDefects = <A, E, R>(
-  effect: Effect.Effect<A, E | HttpClientError.HttpClientError | Schema.SchemaError, R>,
-): Effect.Effect<A, E, R> =>
-  Effect.catchIf(
-    effect,
-    (error): error is HttpClientError.HttpClientError | Schema.SchemaError =>
-      HttpClientError.isHttpClientError(error) || Schema.isSchemaError(error),
-    Effect.die,
-  );

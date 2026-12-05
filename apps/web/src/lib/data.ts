@@ -36,11 +36,12 @@ import {
   sealValue,
   vouchedScopedReader,
 } from '@baymutt/keys';
+import { faultsAsDefects } from '@internal/effect-api';
 import * as Effect from 'effect/Effect';
 import * as Atom from 'effect/reactivity/Atom';
 import * as Reactivity from 'effect/reactivity/Reactivity';
 import * as Schema from 'effect/Schema';
-import { ApiClient, faultsAsDefects } from './api.ts';
+import { ApiClient } from './api.ts';
 import {
   addPasskey,
   keys,

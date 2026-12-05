@@ -24,6 +24,7 @@
     "@effect/atom-react": "catalog:",
     "@fontsource-variable/geist-mono": "catalog:",
     "@fontsource-variable/schibsted-grotesk": "catalog:",
+    "@internal/effect-api": "workspace:*",
     "@phosphor-icons/react": "catalog:",
     "@tanstack/react-router": "catalog:",
     "better-auth": "catalog:",

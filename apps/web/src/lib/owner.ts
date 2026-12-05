@@ -19,10 +19,11 @@ import {
   type VaultKey,
   vaultProof,
 } from '@baymutt/keys';
+import { faultsAsDefects } from '@internal/effect-api';
 import * as Effect from 'effect/Effect';
 import * as Schema from 'effect/Schema';
 import { create } from 'zustand';
-import { ApiClient, faultsAsDefects, provideVaultProof } from './api.ts';
+import { ApiClient, provideVaultProof } from './api.ts';
 import { type PasskeyProof, SignIn } from './auth.ts';
 import { forgetUnlock, keepUnlock, keptUnlock } from './kept-unlock.ts';
 

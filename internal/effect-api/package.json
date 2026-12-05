@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "What every product's Effect HttpApi definition shares: `coded` (an error class named by its `code` on the wire) and the OpenAPI shaping. No server dependencies, so any client can import it.",
+  "description": "What every product's Effect HttpApi definition shares: `coded` (an error class named by its `code` on the wire), the errors and the session scheme most APIs declare, the OpenAPI shaping, and a client's `faultsAsDefects`. No server dependencies, so any client can import it.",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {

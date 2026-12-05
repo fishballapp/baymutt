@@ -45,3 +45,17 @@ export const coded = <S extends Parameters<typeof toWire>[0]>(
   wireSchemas.set(error, wire);
   return wire;
 };
+
+/** A request that does not match the endpoint's schema: a path, a query, a header or the body. */
+export class InvalidRequestError extends Schema.TaggedError<InvalidRequestError>()(
+  'InvalidRequestError',
+  { message: ErrorMessageSchema },
+  { httpApiStatus: 400 },
+) {}
+
+/** No credential, or one that does not verify. */
+export class UnauthorizedError extends Schema.TaggedError<UnauthorizedError>()(
+  'UnauthorizedError',
+  { message: ErrorMessageSchema },
+  { httpApiStatus: 401 },
+) {}
