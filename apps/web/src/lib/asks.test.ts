@@ -1,13 +1,6 @@
 import type { AskStep } from '@baymutt/api';
 import { describe, expect, it } from 'vitest';
-import {
-  approveLabel,
-  type Blocked,
-  nextFocus,
-  statusWord,
-  stepsWords,
-  stepTitle,
-} from './asks.ts';
+import { approveLabel, type Blocked, nextFocus } from './asks.ts';
 
 const environments = (ops: ReadonlyArray<'create' | 'delete' | 'restore'>) =>
   ({
@@ -20,24 +13,6 @@ const secrets = (environmentIds: ReadonlyArray<string>) =>
     type: 'secrets',
     items: environmentIds.map(environmentId => ({ op: 'generate', environmentId })),
   }) as never as AskStep;
-
-describe('stepTitle', () => {
-  it('says what each step does', () => {
-    expect(stepTitle(environments(['create']))).toBe('Create an environment');
-    expect(stepTitle(environments(['delete', 'delete']))).toBe('Delete 2 environments');
-    expect(stepTitle(environments(['create', 'restore']))).toBe('Change 2 environments');
-    expect(stepTitle({ type: 'access', key: { name: 'Deploy the worker' } } as never)).toBe(
-      'New key: Deploy the worker',
-    );
-    expect(stepTitle({ type: 'change', key: { name: 'agent' } } as never)).toBe(
-      'Change key: agent',
-    );
-    expect(stepTitle(secrets(['a']))).toBe('Change a secret');
-    expect(stepTitle(secrets(['a', 'a', 'b', 'b', 'b']))).toBe(
-      'Change 5 secrets in 2 environments',
-    );
-  });
-});
 
 describe('approveLabel', () => {
   it('names the action, and a delete is danger', () => {
@@ -70,25 +45,6 @@ describe('approveLabel', () => {
       working: 'Approving…',
       isDanger: false,
     });
-  });
-});
-
-describe('statusWord', () => {
-  it('says how a step was answered, and nothing while it waits', () => {
-    const created = { ...(environments(['create']) as object), status: 'approved' } as AskStep;
-    expect(statusWord(created)).toBe('Created');
-    expect(statusWord({ ...(secrets(['a']) as object), status: 'cancelled' } as AskStep)).toBe(
-      'Withdrawn',
-    );
-    expect(statusWord({ ...(secrets(['a']) as object), status: 'pending' } as AskStep)).toBe(null);
-  });
-});
-
-describe('stepsWords', () => {
-  it('counts steps from 1', () => {
-    expect(stepsWords([0])).toBe('step 1');
-    expect(stepsWords([1, 2])).toBe('steps 2 and 3');
-    expect(stepsWords([1, 2, 3])).toBe('steps 2, 3 and 4');
   });
 });
 

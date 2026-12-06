@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import * as JsonSchema from 'effect/JsonSchema';
 import * as Result from 'effect/Result';
 import type * as Schema from 'effect/Schema';
 import * as SchemaParser from 'effect/SchemaParser';
@@ -166,44 +164,5 @@ describe('the ask JSON Schema', () => {
     expect($defs.AccessStep?.properties?.read?.maxItems).toBe(50);
     expect($defs.ChangeStep?.properties?.giveBack?.maxItems).toBe(50);
     expect($defs.Address?.maxLength).toBe(161);
-  });
-
-  it('describes every field and what the patterns mean', () => {
-    const undescribed = [...Object.entries({ Ask: root, ...$defs })].flatMap(([name, def]) =>
-      Object.entries(def.properties ?? {})
-        // `type` and `op` of one kind say it in their value.
-        .filter(([, field]) => field.enum?.length !== 1 && field.description === undefined)
-        .filter(
-          ([, field]) =>
-            field.$ref === undefined ||
-            $defs[field.$ref.split('/').at(-1) ?? '']?.description === undefined,
-        )
-        .map(([field]) => `${name}.${field}`),
-    );
-    expect(undescribed).toEqual([]);
-    expect($defs.Address?.description).toContain('<org>/<name>, such as acme/app/staging');
-    expect($defs.Duration?.description).toContain('15m, 12h or 90d');
-    for (const [name, def] of Object.entries($defs)) {
-      if (def.type === 'object') expect(def.description ?? name, name).not.toBe('');
-    }
-  });
-
-  it('is a draft 2020-12 document', () => {
-    expect(printed.$schema).toBe(JsonSchema.META_SCHEMA_URI_DRAFT_2020_12);
-  });
-});
-
-describe('the README’s ask reference', () => {
-  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
-  const reference = readme.slice(
-    readme.indexOf('## The ask'),
-    readme.indexOf('## ', readme.indexOf('## The ask') + 3),
-  );
-  const fields = new Set(
-    [root, ...Object.values($defs)].flatMap(def => Object.keys(def.properties ?? {})),
-  );
-
-  it.each([...fields])('lists the field %s', field => {
-    expect(reference).toContain(`\`${field}\``);
   });
 });

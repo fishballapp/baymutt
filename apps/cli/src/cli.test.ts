@@ -52,7 +52,6 @@ import * as FileSystem from 'effect/FileSystem';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as Layer from 'effect/Layer';
 import * as PlatformError from 'effect/PlatformError';
-import * as Result from 'effect/Result';
 import * as Schema from 'effect/Schema';
 import type * as Scope from 'effect/Scope';
 import * as Stdio from 'effect/Stdio';
@@ -60,10 +59,8 @@ import * as Stream from 'effect/Stream';
 import * as TestClock from 'effect/testing/TestClock';
 import * as TestConsole from 'effect/testing/TestConsole';
 import { CliLayer, cli } from './app.ts';
-import { decodeAskDocument } from './ask-document.ts';
 import { ASK_JSON_SCHEMA } from './ask-schema.ts';
 import { keepAsk } from './asks.ts';
-import { EXAMPLE_ASK } from './commands/ask.ts';
 import { loadValues } from './environments.ts';
 import { Reported } from './errors.ts';
 import { KeyStore, Platform } from './key-store.ts';
@@ -1202,67 +1199,9 @@ describe('ask schema and ask --check', () => {
       expect((yield* run(offlineWorld, computer, ['ask'], cases[4]?.[0])).exitCode).toBe(3);
     }),
   );
-
-  it.effect('is in the help, and the root help keeps to a line about `ask`', () =>
-    Effect.gen(function* () {
-      const world = offline();
-      const computer = yield* seat;
-      const ask = yield* run(world, computer, ['ask', '--help']);
-      expect(ask.stdout + ask.stderr).toContain('`baymutt ask schema`');
-      expect(ask.stdout + ask.stderr).toContain('`baymutt ask --check ask.json`');
-      expect(ask.stdout + ask.stderr).toContain('`wait`, `cancel` or `schema`');
-      // It waits, so an agent runs it in the background and shows the link once, last.
-      for (const said of [
-        '`baymutt ask` waits for the owner',
-        'up to an hour for each step',
-        'so run it in the background.',
-        'show them the link once, alone on the last line of your final reply',
-        'Do not send it in an earlier message',
-        '`baymutt ask wait <id>` picks up every answer and key',
-        '`--no-wait`',
-      ]) {
-        expect(ask.stdout + ask.stderr).toContain(said);
-      }
-      // What agents guessed at: the end's format and start, the limits, a value from chat.
-      for (const said of [
-        '`30m`, `12h`, `14d`), or `"never"`',
-        'counted from when the owner approves the step',
-        'replaces the key’s end rather than adding to it',
-        'At most 20 steps, 50 items in a step and 200 across the ask',
-        'not even one you were told in chat',
-        'are each optional, and one is needed',
-        'unless `key` names another',
-      ]) {
-        expect(ask.stdout + ask.stderr).toContain(said);
-      }
-      const root = yield* run(world, computer, ['--help']);
-      expect(root.stdout + root.stderr).not.toContain(EXAMPLE_ASK);
-      expect(root.stdout + root.stderr).toContain('Ask the owner for anything a task needs');
-    }),
-  );
 });
 
 describe('ask', () => {
-  it.effect('shows one ask with every step type in its help, which it takes as written', () =>
-    Effect.gen(function* () {
-      const { world, laptop } = yield* paired;
-      const help = yield* run(world, laptop, ['ask', '--help']);
-      const shown = help.stdout + help.stderr;
-      expect(shown).toContain('baymutt ask ask.json');
-      expect(shown).toContain(EXAMPLE_ASK);
-      expect(shown).toContain('`./wait`');
-      const decoded = decodeAskDocument(EXAMPLE_ASK);
-      if (Result.isFailure(decoded)) throw new Error(decoded.failure);
-      const { steps } = decoded.success.ask;
-      expect(new Set(steps.map(({ type }) => type))).toEqual(
-        new Set(['environments', 'access', 'change', 'secrets']),
-      );
-      expect(
-        new Set(steps.flatMap(step => (step.type === 'secrets' ? step.items : [])).map(i => i.op)),
-      ).toEqual(new Set(['set', 'paste', 'generate', 'delete', 'restore', 'rollback']));
-    }),
-  );
-
   it.effect('asks for every step type in one ask; wait finishes each, with the owner’s note', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

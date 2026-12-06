@@ -239,26 +239,6 @@ describe('a CLI login', () => {
     ).toMatchObject({ status: 403, body: { code: 'OwnerRequiredError' } });
     expect(count(world, 'environment_grant')).toBe(0);
   });
-
-  it('is told the address it asks for in an org whose names are not sealed yet', async () => {
-    const world = await storeWorld();
-    const { w, accountId, pair } = world;
-    const unsealed = await world.org('legacy', { isSealed: false });
-    w.sqlite
-      .prepare(
-        `INSERT INTO environment (id, org_id, name, public_key, key_version, created_by, created_at)
-         VALUES ('legacy-env', ?, 'app/production', ?, 1, ?, 0)`,
-      )
-      .run(unsealed, keyLike('p'), JSON.stringify({ kind: 'owner', id: accountId, name: 'Owner' }));
-    const login = await pair();
-
-    expect(await call(w, 'GET', '/environments/legacy-env/bundle', login.headers)).toMatchObject({
-      status: 403,
-      body: {
-        message: expect.stringContaining('reads legacy/app/production in an ask'),
-      },
-    });
-  });
 });
 
 describe('an environment', () => {

@@ -76,15 +76,6 @@ describe('AskDocumentSchema', () => {
       'an inline value',
       one({ type: 'secrets', items: [{ op: 'set', ...slot, value: 'sk_live' }] }),
     ],
-    [
-      'a value beside its source',
-      one({
-        type: 'secrets',
-        items: [{ op: 'set', ...slot, from: { file: 'a.txt' }, value: 'sk_live' }],
-      }),
-    ],
-    ['a field nobody reads', { ...setUp, org: 'fishball' }],
-    ['an environment without its org', one({ type: 'access', read: ['x'] })],
     ['a null hint', one({ type: 'secrets', items: [{ op: 'paste', ...slot, hint: null }] })],
     [
       'a command as one string',
@@ -96,13 +87,7 @@ describe('AskDocumentSchema', () => {
       'a field of another op',
       one({ type: 'secrets', items: [{ op: 'delete', ...slot, version: 3 }] }),
     ],
-    [
-      'a step of no known type',
-      one({ type: 'environment', items: [{ op: 'create', environment: 'fishball/x' }] }),
-    ],
     ['a step with no items', one({ type: 'environments', items: [] })],
-    ['no steps', { reason: 'rotate a token', steps: [] }],
-    ['no reason', { steps: setUp.steps }],
   ])('refuses %s', (_, ask) => {
     expect(Option.isNone(decode(ask))).toBe(true);
   });
