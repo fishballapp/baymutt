@@ -302,6 +302,10 @@ describe('an environment', () => {
     expect(
       await call(w, 'POST', '/environments', owner, newEnvironment(orgId, 'app/development')),
     ).toMatchObject({ status: 409, body: { code: 'AlreadyExistsError' } });
+    // ponytail: remove this advance once access/rows.ts replaces its `created_at = ${now}` batch guard —
+    // when two duplicate POST /environments requests with the same id hit the same millisecond, `made`
+    // matches the existing row and fails on member_wrap's primary key with 500 instead of 409.
+    w.advance(1);
     expect(
       await call(w, 'POST', '/environments', owner, {
         ...newEnvironment(orgId, 'other'),

@@ -12,7 +12,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "vitest run --passWithNoTests",
+    "test": "vitest run",
     "check:effect": "effect-tsgo diagnostics --project tsconfig.app.json --format text",
     "drive": "node harness/drive.ts"
   },

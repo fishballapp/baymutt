@@ -8,9 +8,9 @@ import { tokenHash } from '@baymutt/keys/wire';
 import { json } from '@internal/effect-worker/testing';
 import { describe, expect, it } from 'vitest';
 import { indexOf, sealedOf } from '../test-store.ts';
-import { keyLike, sealedLike, testWorld } from '../test-support.ts';
+import { keyLike, sealedLike, TEST_NOW, testWorld } from '../test-support.ts';
 
-const NOW = Date.now();
+const NOW = TEST_NOW;
 const HOUR = 3600 * 1000;
 
 /** Fixed ids: a key's id is the UUID in its bearer. */
@@ -90,6 +90,7 @@ const seed = async () => {
   const kept: Record<string, unknown> = {};
 
   const run = (db: DatabaseSync) => {
+    db.function('unixepoch', () => Math.floor(NOW / 1000));
     db.exec(`
       INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt)
         VALUES ('u', 'u', 'u@example.test', 1, 'now', 'now');
@@ -418,11 +419,12 @@ describe('migration 0007', () => {
     expect(
       all(sqlite, 'SELECT * FROM environment_grant ORDER BY credential_id, environment_id'),
     ).toEqual(
-      reads.sort((one, other) =>
-        `${one.credential_id}${one.environment_id}`.localeCompare(
-          `${other.credential_id}${other.environment_id}`,
-        ),
-      ),
+      reads.toSorted((one, other) => {
+        const oneKey = `${one.credential_id}${one.environment_id}`;
+        const otherKey = `${other.credential_id}${other.environment_id}`;
+        if (oneKey < otherKey) return -1;
+        return oneKey > otherKey ? 1 : 0;
+      }),
     );
   });
 
@@ -441,7 +443,7 @@ describe('migration 0007', () => {
       if (revoked.includes(row.id as (typeof revoked)[number])) {
         expect(row).toEqual({
           ...before.get(row.id),
-          revoked_at: expect.any(Number),
+          revoked_at: NOW,
           bearer_hash: '',
         });
       } else {
@@ -474,7 +476,7 @@ describe('migration 0007', () => {
     ).toEqual([
       { position: 0, status: 'approved', resolved_at: NOW },
       { position: 1, status: 'pending', resolved_at: null },
-      { position: 2, status: 'rejected', resolved_at: expect.any(Number) },
+      { position: 2, status: 'rejected', resolved_at: NOW },
       { position: 3, status: 'pending', resolved_at: null },
       { position: 4, status: 'pending', resolved_at: null },
     ]);

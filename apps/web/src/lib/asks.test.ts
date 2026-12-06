@@ -50,9 +50,24 @@ describe('approveLabel', () => {
       label: 'Delete environment',
       isDanger: true,
     });
+    expect(approveLabel(environments(['create', 'delete']))).toEqual({
+      label: 'Approve 2 environment changes',
+      working: 'Approving…',
+      isDanger: true,
+    });
     expect(approveLabel(secrets(['a', 'b']))).toEqual({
       label: 'Approve 2 secret changes',
       working: 'Sealing…',
+      isDanger: false,
+    });
+    expect(
+      approveLabel({
+        type: 'secrets',
+        items: [{ op: 'delete', environmentId: 'a' }],
+      } as never as AskStep),
+    ).toEqual({
+      label: 'Approve secret change',
+      working: 'Approving…',
       isDanger: false,
     });
   });
@@ -96,11 +111,11 @@ describe('nextFocus', () => {
     expect(nextFocus(steps, blockedOf, 0)).toBe(2);
   });
 
-  it('counts a blocked step, as when the step it needed was rejected', () => {
+  it('counts a blocked step even while it still lists waitsFor', () => {
     const steps = [
       step(0, 'rejected'),
-      step(1, 'pending', { blocked: 'gone' }),
-      step(2, 'pending', { blocked: 'gone' }),
+      step(1, 'pending', { waitsFor: [0], blocked: 'gone' }),
+      step(2, 'pending'),
     ];
     expect(nextFocus(steps, blockedOf, 0)).toBe(1);
   });

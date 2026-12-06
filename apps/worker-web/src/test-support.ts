@@ -6,6 +6,8 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createTestD1, type LegacyRows } from '@internal/effect-worker/testing';
 import { APIError } from 'better-auth/api';
+import * as Clock from 'effect/Clock';
+import * as Effect from 'effect/Effect';
 import * as HttpRouter from 'effect/http/HttpRouter';
 import * as Layer from 'effect/Layer';
 import { onTestFinished } from 'vitest';
@@ -18,9 +20,32 @@ const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url).hr
 
 export const ORIGIN = 'http://localhost:5183';
 
+/** Pinned starting instant for Worker tests: 2026-06-15T12:00:00.000Z. */
+export const TEST_NOW = 1_781_524_800_000;
+
+const makeClockLayer = (now: () => number) =>
+  Layer.effect(
+    Clock.Clock,
+    Clock.clockWith(live =>
+      Effect.succeed<Clock.Clock>({
+        currentTimeMillisUnsafe: now,
+        currentTimeMillis: Effect.sync(now),
+        currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+        currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+        monotonicTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+        monotonicTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+        sleep: duration => live.sleep(duration),
+      }),
+    ),
+  );
+
 type TestSession = { readonly userId: string; readonly createdAt: Date };
 
-const fakeAuth = (sqlite: DatabaseSync, sessions: Record<string, TestSession>): BaymuttAuth =>
+const fakeAuth = (
+  sqlite: DatabaseSync,
+  sessions: Record<string, TestSession>,
+  now: () => number,
+): BaymuttAuth =>
   ({
     handler: async () => new Response('better-auth'),
     api: {
@@ -47,7 +72,7 @@ const fakeAuth = (sqlite: DatabaseSync, sessions: Record<string, TestSession>): 
         }
         const id = crypto.randomUUID();
         // biome-ignore lint/plugin/no-date: the plugin stores a date as ISO text, as this mirrors.
-        const createdAt = new Date().toISOString();
+        const createdAt = new Date(now()).toISOString();
         insert(sqlite, 'organization', { id, name, slug, createdAt });
         insert(sqlite, 'member', {
           id: crypto.randomUUID(),
@@ -92,7 +117,16 @@ export type Headers_ = Record<string, string>;
  * `api` is the real HTTP app; `fetch` is the same app as a `fetch`, for a real client under test.
  * `legacy` seeds rows partway through the migrations, to run the Worker over what one converted.
  */
-export const testWorld = ({ legacy }: { readonly legacy?: LegacyRows } = {}) => {
+export const testWorld = ({
+  legacy,
+  now: initialNow = TEST_NOW,
+}: {
+  readonly legacy?: LegacyRows;
+  readonly now?: number;
+} = {}) => {
+  let currentNow = initialNow;
+  const now = () => currentNow;
+  const clockLayer = makeClockLayer(now);
   const { sqlite, d1, beforeStatement } = createTestD1({ migrationsDir, legacy });
   const env = {
     DB: d1,
@@ -103,8 +137,8 @@ export const testWorld = ({ legacy }: { readonly legacy?: LegacyRows } = {}) => 
   } as unknown as Env;
   const sessions: Record<string, TestSession> = {};
   const services = makeWorkerLayer(env, {
-    auth: Auth.layerFromInstance(() => fakeAuth(sqlite, sessions)),
-  });
+    auth: Auth.layerFromInstance(() => fakeAuth(sqlite, sessions, now)),
+  }).pipe(Layer.provideMerge(clockLayer));
 
   const { handler, dispose } = HttpRouter.toWebHandler(HttpApp.pipe(Layer.provideMerge(services)), {
     disableLogger: true,
@@ -114,14 +148,14 @@ export const testWorld = ({ legacy }: { readonly legacy?: LegacyRows } = {}) => 
   /** A signed-in user with one passkey, and no account (vault) yet. */
   const user = (id = 'user-1') => {
     // biome-ignore lint/plugin/no-date: Better Auth's `user` table: its createdAt column is a date, which this fixture writes as the ISO text the adapter stores.
-    const now = new Date().toISOString();
+    const createdAt = new Date(currentNow).toISOString();
     insert(sqlite, 'user', {
       id,
       name: id,
       email: `${id}@example.test`,
       emailVerified: 0,
-      createdAt: now,
-      updatedAt: now,
+      createdAt,
+      updatedAt: createdAt,
     });
     const passkey = (name = 'first') => {
       const row = { passkeyId: `${id}-passkey-${name}`, credentialId: `${id}-webauthn-${name}` };
@@ -134,7 +168,7 @@ export const testWorld = ({ legacy }: { readonly legacy?: LegacyRows } = {}) => 
         counter: 0,
         deviceType: 'multiDevice',
         backedUp: 1,
-        createdAt: now,
+        createdAt,
       });
       return row;
     };
@@ -145,13 +179,20 @@ export const testWorld = ({ legacy }: { readonly legacy?: LegacyRows } = {}) => 
   const signIn = (userId: string): Headers_ => {
     const token = `session-${userId}-${Object.keys(sessions).length}`;
     // biome-ignore lint/plugin/no-date: Better Auth types a session's createdAt as Date; this fake session mirrors it.
-    sessions[token] = { userId, createdAt: new Date() };
+    sessions[token] = { userId, createdAt: new Date(currentNow) };
     return { cookie: `__Secure-better-auth.session_token=${token}`, origin: ORIGIN };
   };
 
   return {
     sqlite,
     beforeStatement,
+    now,
+    setTime: (at: number) => {
+      currentNow = at;
+    },
+    advance: (ms: number) => {
+      currentNow += ms;
+    },
     user,
     signIn,
     services,

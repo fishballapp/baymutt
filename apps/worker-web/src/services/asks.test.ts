@@ -16,7 +16,7 @@ import {
   VAULT_PROOF,
   VOUCHERS,
 } from '../test-store.ts';
-import { keyLike, sealedLike } from '../test-support.ts';
+import { keyLike, sealedLike, TEST_NOW } from '../test-support.ts';
 import { Access } from './access.ts';
 
 const HOUR = 3600 * 1000;
@@ -274,7 +274,7 @@ describe('asking', () => {
 
   it('is refused what it cannot name', async () => {
     const world = await setup();
-    const { production, staging, send, org, environment, creating, w, orgId } = world;
+    const { production, staging, send, org, environment, creating, w } = world;
     const elsewhere = await environment('other/production', await org('other'));
     const key = await newKey('k');
     const access = (read: string[]) => ({
@@ -352,7 +352,6 @@ describe('asking', () => {
       body: { code: 'NamesNotSealedError' },
     });
     expect(w.sqlite.prepare('SELECT COUNT(*) AS n FROM ask').get()).toEqual({ n: 0 });
-    expect(orgId).toBeDefined();
   });
 });
 
@@ -372,7 +371,7 @@ describe('the beta limits', () => {
         `filler-${index}`,
         keyLike('f'),
         keyLike('h'),
-        Date.now(),
+        TEST_NOW,
       );
     }
     const access = async () => ({
@@ -424,7 +423,7 @@ describe('the beta limits', () => {
 describe('each step, approved', () => {
   it('creates, deletes and restores environments in one write', async () => {
     const world = await setup();
-    const { w, owner, staging, asked, approve, read, creating, keyPairs, orgId } = world;
+    const { w, owner, staging, asked, approve, read, creating, keyPairs } = world;
     await ok(w, 'DELETE', `/environments/${staging}`, owner);
     const preview = creating('app/preview');
     const ask = await asked([
@@ -457,7 +456,6 @@ describe('each step, approved', () => {
     expect((await approve(removing.id, 0, keyPairs())).status).toBe(200);
     const bin = await ok<{ environments: { id: string }[] }>(w, 'GET', '/bin', owner);
     expect(bin.environments.map(({ id }) => id)).toContain(preview.environmentId);
-    expect(orgId).toBeDefined();
   });
 
   it('refuses to create an environment whose name the org took meanwhile', async () => {
@@ -491,7 +489,7 @@ describe('each step, approved', () => {
         read: [production],
       },
     ]);
-    const end = Date.now() + 2 * DAY;
+    const end = w.now() + 2 * DAY;
     expect(
       await approve(ask.id, 0, reading('access', [production], { expiresAt: end })),
     ).toMatchObject({
@@ -851,7 +849,7 @@ describe('a CLI login that is gone', () => {
     const ask = await asked(await twoSteps(world));
     w.sqlite
       .prepare('UPDATE credential SET expires_at = ? WHERE id = ?')
-      .run(Date.now() - 1, login.id);
+      .run(w.now() - 1, login.id);
     expect(await sweep(world)).toEqual({ expired: 0, rejected: 1, removed: 0 });
     expect((await read(ask.id)).steps.map(({ status }) => status)).toEqual([
       'rejected',
@@ -1182,13 +1180,11 @@ describe('an hour on', () => {
       { type: 'access', key: key.payload, command: null, end: HOUR, read: [production] },
     ]);
     expect(
-      (await approve(ask.id, 0, reading('access', [production], { expiresAt: Date.now() + HOUR })))
+      (await approve(ask.id, 0, reading('access', [production], { expiresAt: w.now() + HOUR })))
         .status,
     ).toBe(200);
     w.sqlite.prepare('DELETE FROM ask').run();
-    w.sqlite
-      .prepare('UPDATE credential SET expires_at = ? WHERE id = ?')
-      .run(Date.now() - 1, key.payload.id);
+    w.advance(HOUR);
     await Effect.runPromise(
       Effect.flatMap(Access, access => access.sweepEndedKeys).pipe(Effect.provide(w.services)),
     );

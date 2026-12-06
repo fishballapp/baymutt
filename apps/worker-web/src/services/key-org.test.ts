@@ -160,7 +160,9 @@ describe('a key', () => {
     expect(purged.status).toBe(204);
     await ok(w, 'DELETE', `/orgs/${other}`, owner);
     expect(w.sqlite.prepare('SELECT id FROM credential WHERE id = ?').get(key.id)).toBeUndefined();
-    expect(w.sqlite.prepare('SELECT id FROM credential WHERE id = ?').get(login.id)).toBeDefined();
+    expect(w.sqlite.prepare('SELECT id FROM credential WHERE id = ?').get(login.id)).toEqual({
+      id: login.id,
+    });
   });
 });
 

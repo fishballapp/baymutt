@@ -5,9 +5,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 export declare const ORIGIN: string;
+export declare const TEST_NOW: number;
 
 export type TestWorld = {
   readonly sqlite: DatabaseSync;
+  readonly now: () => number;
+  readonly setTime: (at: number) => void;
+  readonly advance: (ms: number) => void;
   readonly user: (id?: string) => {
     readonly id: string;
     readonly first: { readonly passkeyId: string; readonly credentialId: string };

@@ -15,7 +15,7 @@ import {
 import { tokenHash } from '@baymutt/keys/wire';
 import { describe, expect, it } from 'vitest';
 import { call, NAMES_KEY_WRAP, ok, type StoreWorld, storeWorld } from '../test-store.ts';
-import { keyLike, sealedLike } from '../test-support.ts';
+import { keyLike, sealedLike, TEST_NOW } from '../test-support.ts';
 
 const party = async (id: string) => {
   const pair = await generateEnvironmentKey();
@@ -89,7 +89,7 @@ const legacy = async (world: StoreWorld) => {
     orgId,
     keyLike('p'),
     by,
-    Date.now() + 1e9,
+    TEST_NOW + 1e9,
   );
   for (const [environmentId, name] of [
     ['live-env', 'API_KEY'],
@@ -386,7 +386,7 @@ describe('sealing an org’s names', () => {
         ['app/production', null],
       ]),
     );
-    expect(events.find(({ action }) => action === 'names.seal')).toBeDefined();
+    expect(events.map(({ action }) => action)).toContain('names.seal');
 
     // Still none, after everything since.
     const after = dump(world);

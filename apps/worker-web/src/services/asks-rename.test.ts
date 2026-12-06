@@ -19,9 +19,9 @@ import { tokenHash } from '@baymutt/keys/wire';
 import { json } from '@internal/effect-worker/testing';
 import { describe, expect, it } from 'vitest';
 import { indexOf, sealedOf, VAULT_PROOF } from '../test-store.ts';
-import { keyLike, sealedLike, send, testWorld } from '../test-support.ts';
+import { keyLike, sealedLike, send, TEST_NOW, testWorld } from '../test-support.ts';
 
-const NOW = Date.now();
+const NOW = TEST_NOW;
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 

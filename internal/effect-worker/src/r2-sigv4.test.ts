@@ -10,106 +10,36 @@ const creds: R2Creds = {
 };
 
 const FIXED = Temporal.Instant.from('2026-06-22T00:00:00.000Z').epochMilliseconds;
-const KEY = 'assets/org_x/asset_y/clip.mp4';
 
-describe('presignPutUrl for a multipart part (AWS SigV4)', () => {
-  it('builds a well-formed presigned PUT URL', async () => {
+describe('presignPutUrl', () => {
+  it('matches an independent SigV4 signer for a multipart part', async () => {
     const url = await presignPutUrl({
-      creds,
-      key: KEY,
+      creds: { ...creds, bucket: 'dynm-link-files' },
+      key: 'uploads/user_1/01J/big file.bin',
       expiresInSeconds: 3600,
       now: FIXED,
-      part: { uploadId: 'UPLOAD-ID-1', partNumber: 1 },
+      part: { uploadId: 'UPLOAD-ID+1', partNumber: 7 },
     });
-    expect(url.startsWith('https://acc123.r2.cloudflarestorage.com/media-bucket/')).toBe(true);
-    expect(url).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
+    expect(url).toContain(
+      'https://acc123.r2.cloudflarestorage.com/dynm-link-files/uploads/user_1/01J/big%20file.bin?',
+    );
     expect(url).toContain(
       'X-Amz-Credential=AKIAEXAMPLE0000000000%2F20260622%2Fauto%2Fs3%2Faws4_request',
     );
-    expect(url).toContain('X-Amz-Date=20260622T000000Z');
-    expect(url).toContain('X-Amz-Expires=3600');
-    expect(url).toContain('X-Amz-SignedHeaders=host');
-    expect(url).toContain('partNumber=1');
-    expect(url).toContain('uploadId=UPLOAD-ID-1');
-    expect(url).toMatch(/X-Amz-Signature=[0-9a-f]{64}$/);
+    const params = new URL(url).searchParams;
+    expect(params.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
+    expect(params.get('X-Amz-Date')).toBe('20260622T000000Z');
+    expect(params.get('X-Amz-Expires')).toBe('3600');
+    expect(params.get('X-Amz-SignedHeaders')).toBe('host');
+    expect(params.get('partNumber')).toBe('7');
+    expect(params.get('uploadId')).toBe('UPLOAD-ID+1');
+    // Checked against aws4fetch (`signQuery: true`), an independent SigV4 signer.
+    expect(params.get('X-Amz-Signature')).toBe(
+      '43b8ed1cee8cf9d29efcfd5d8a0af0b1d36f9092e9d7cca1b811e45594ac9425',
+    );
   });
 
-  it('is deterministic for fixed inputs', async () => {
-    const a = await presignPutUrl({
-      creds,
-      key: KEY,
-      expiresInSeconds: 3600,
-      now: FIXED,
-      part: { uploadId: 'UPLOAD-ID-1', partNumber: 1 },
-    });
-    const b = await presignPutUrl({
-      creds,
-      key: KEY,
-      expiresInSeconds: 3600,
-      now: FIXED,
-      part: { uploadId: 'UPLOAD-ID-1', partNumber: 1 },
-    });
-    expect(a).toBe(b);
-  });
-
-  it('signs each part number distinctly', async () => {
-    const part1 = await presignPutUrl({
-      creds,
-      key: KEY,
-      expiresInSeconds: 3600,
-      now: FIXED,
-      part: { uploadId: 'UPLOAD-ID-1', partNumber: 1 },
-    });
-    const part2 = await presignPutUrl({
-      creds,
-      key: KEY,
-      expiresInSeconds: 3600,
-      now: FIXED,
-      part: { uploadId: 'UPLOAD-ID-1', partNumber: 2 },
-    });
-    const sig = (url: string) => /X-Amz-Signature=([0-9a-f]{64})/.exec(url)?.[1];
-    expect(sig(part1)).not.toBe(sig(part2));
-  });
-
-  it('preserves key slashes but percent-encodes the path segments', async () => {
-    const url = await presignPutUrl({
-      creds,
-      key: 'a b/c+d',
-      expiresInSeconds: 60,
-      now: FIXED,
-      part: { uploadId: 'U', partNumber: 1 },
-    });
-    expect(url).toContain('/media-bucket/a%20b/c%2Bd?');
-  });
-});
-
-describe('presignPutUrl (single-object SigV4)', () => {
-  const THUMB_KEY = 'assets/org_x/asset_y/thumbnail.jpg';
-
-  it('builds a well-formed presigned PUT URL with no multipart query params', async () => {
-    const url = await presignPutUrl({ creds, key: THUMB_KEY, expiresInSeconds: 3600, now: FIXED });
-    expect(
-      url.startsWith(
-        'https://acc123.r2.cloudflarestorage.com/media-bucket/assets/org_x/asset_y/thumbnail.jpg?',
-      ),
-    ).toBe(true);
-    expect(url).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
-    expect(url).toContain('X-Amz-SignedHeaders=host');
-    expect(url).toContain('X-Amz-Expires=3600');
-    expect(url).toMatch(/X-Amz-Signature=[0-9a-f]{64}$/);
-    expect(url).not.toContain('partNumber');
-    expect(url).not.toContain('uploadId');
-  });
-
-  it('is deterministic for fixed inputs', async () => {
-    const a = await presignPutUrl({ creds, key: THUMB_KEY, expiresInSeconds: 3600, now: FIXED });
-    const b = await presignPutUrl({ creds, key: THUMB_KEY, expiresInSeconds: 3600, now: FIXED });
-    expect(a).toBe(b);
-  });
-});
-
-describe('presignPutUrl for a whole object of a fixed type', () => {
-  it('signs the Content-Type, so the PUT must send exactly that type', async () => {
+  it('matches an independent SigV4 signer when binding Content-Type', async () => {
     const presign = (contentType?: string) =>
       presignPutUrl({
         creds,
@@ -126,30 +56,57 @@ describe('presignPutUrl for a whole object of a fixed type', () => {
     );
     expect(new URL(await presign()).searchParams.get('X-Amz-SignedHeaders')).toBe('host');
   });
-});
 
-describe('presignPutUrl for one part of a multipart upload', () => {
-  it('signs as an independent SigV4 signer does, upload id and part number included', async () => {
+  it('omits multipart query params for a single-object upload', async () => {
     const url = await presignPutUrl({
-      creds: { ...creds, bucket: 'dynm-link-files' },
-      key: 'uploads/user_1/01J/big file.bin',
+      creds,
+      key: 'assets/org_x/asset_y/thumbnail.jpg',
       expiresInSeconds: 3600,
       now: FIXED,
-      part: { uploadId: 'UPLOAD-ID+1', partNumber: 7 },
     });
-    const params = new URL(url).searchParams;
-    expect(params.get('partNumber')).toBe('7');
-    expect(params.get('uploadId')).toBe('UPLOAD-ID+1');
-    expect(params.get('X-Amz-SignedHeaders')).toBe('host');
-    // Checked against aws4fetch (`signQuery: true`), an independent SigV4 signer.
-    expect(params.get('X-Amz-Signature')).toBe(
-      '43b8ed1cee8cf9d29efcfd5d8a0af0b1d36f9092e9d7cca1b811e45594ac9425',
+    expect(url).toMatch(
+      /^https:\/\/acc123\.r2\.cloudflarestorage\.com\/media-bucket\/assets\/org_x\/asset_y\/thumbnail\.jpg\?.*X-Amz-Signature=[0-9a-f]{64}$/,
     );
+    const params = new URL(url).searchParams;
+    expect(params.get('X-Amz-SignedHeaders')).toBe('host');
+    expect(params.has('partNumber')).toBe(false);
+    expect(params.has('uploadId')).toBe(false);
+  });
+
+  it('signs each part number distinctly', async () => {
+    const part1 = await presignPutUrl({
+      creds,
+      key: 'assets/org_x/asset_y/clip.mp4',
+      expiresInSeconds: 3600,
+      now: FIXED,
+      part: { uploadId: 'UPLOAD-ID-1', partNumber: 1 },
+    });
+    const part2 = await presignPutUrl({
+      creds,
+      key: 'assets/org_x/asset_y/clip.mp4',
+      expiresInSeconds: 3600,
+      now: FIXED,
+      part: { uploadId: 'UPLOAD-ID-1', partNumber: 2 },
+    });
+    expect(new URL(part1).searchParams.get('X-Amz-Signature')).not.toBe(
+      new URL(part2).searchParams.get('X-Amz-Signature'),
+    );
+  });
+
+  it('preserves key slashes and percent-encodes RFC 3986 reserved characters per segment', async () => {
+    const url = await presignPutUrl({
+      creds,
+      key: "a b/c+d/!*'()",
+      expiresInSeconds: 60,
+      now: FIXED,
+      part: { uploadId: 'U', partNumber: 1 },
+    });
+    expect(url).toContain('/media-bucket/a%20b/c%2Bd/%21%2A%27%28%29?');
   });
 });
 
-describe('signedControlHeaders for a server-side copy', () => {
-  it('signs the headers the copy carries, so S3 takes its x-amz-copy-source', async () => {
+describe('signedControlHeaders', () => {
+  it('signs caller-supplied headers in sorted order for a server-side copy', async () => {
     const headers = await signedControlHeaders({
       creds,
       method: 'PUT',

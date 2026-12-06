@@ -13,7 +13,7 @@ describe('expiry', () => {
     const login = await pair('laptop');
     const ci = await serviceAccount([environmentId], { maker: login });
 
-    await ok(w, 'PUT', `/credentials/${login.id}/expiry`, owner, { expiresAt: Date.now() - 1 });
+    await ok(w, 'PUT', `/credentials/${login.id}/expiry`, owner, { expiresAt: w.now() - 1 });
 
     for (const { headers } of [login, ci]) {
       expect(await call(w, 'GET', '/environments', headers)).toMatchObject({
@@ -32,7 +32,7 @@ describe('expiry', () => {
       body: { credentials: [{ id: login.id, expiresAt: expect.any(Number) }, { id: ci.id }] },
     });
 
-    const later = Date.now() + 30 * DAY;
+    const later = w.now() + 30 * DAY;
     expect(
       await call(w, 'PUT', `/credentials/${login.id}/expiry`, owner, { expiresAt: later }),
     ).toMatchObject({ status: 200, body: { id: login.id, expiresAt: later } });
@@ -53,18 +53,17 @@ describe('expiry', () => {
   it('refuses a key whose expiry was set when it was made or approved, once it passes', async () => {
     const world = await storeWorld();
     const { w, pair, serviceAccount, environment } = world;
-    const expired = await pair('laptop', { expiresAt: Date.now() - 1 });
-    const live = await pair('server', { expiresAt: Date.now() + DAY });
+    const expired = await pair('laptop', { expiresAt: w.now() - 1 });
+    const live = await pair('server', { expiresAt: w.now() + 2 * DAY });
     const ci = await serviceAccount([await environment('app')], {
       maker: live,
-      expiresAt: Date.now() + DAY,
+      expiresAt: w.now() + DAY,
     });
-    // As the end the owner approved has passed: an approval refuses an end already past.
-    w.sqlite
-      .prepare('UPDATE credential SET expires_at = ? WHERE id = ?')
-      .run(Date.now() - 1, ci.id);
 
     expect(await call(w, 'GET', '/me', expired.headers)).toMatchObject({ status: 401 });
+    w.advance(DAY - 1);
+    expect(await call(w, 'GET', '/me', ci.headers)).toMatchObject({ status: 200 });
+    w.advance(1);
     expect(await call(w, 'GET', '/me', live.headers)).toMatchObject({ status: 200 });
     expect(await call(w, 'GET', '/me', ci.headers)).toMatchObject({ status: 401 });
   });
@@ -72,7 +71,7 @@ describe('expiry', () => {
   it('is the owner’s alone to change, never the key’s own', async () => {
     const world = await storeWorld();
     const { w, pair, locked, serviceAccount, environment } = world;
-    const login = await pair('laptop', { expiresAt: Date.now() + DAY });
+    const login = await pair('laptop', { expiresAt: w.now() + DAY });
     const ci = await serviceAccount([await environment('app')], {
       maker: login,
     });

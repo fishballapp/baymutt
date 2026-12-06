@@ -1,11 +1,12 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { createTestD1 } from './testing';
 
 const testD1 = () => {
   const migrationsDir = mkdtempSync(join(tmpdir(), 'test-d1-'));
+  onTestFinished(() => rmSync(migrationsDir, { recursive: true, force: true }));
   writeFileSync(join(migrationsDir, '0001_t.sql'), 'CREATE TABLE t (n INTEGER NOT NULL);');
   return createTestD1({ migrationsDir });
 };
@@ -32,7 +33,7 @@ describe('createTestD1', () => {
     const { d1, sqlite } = testD1();
     const ok = d1.prepare('INSERT INTO t (n) VALUES (1)');
     const bad = d1.prepare('INSERT INTO t (n) VALUES (NULL)');
-    await expect(d1.batch([ok, bad])).rejects.toThrow();
+    await expect(d1.batch([ok, bad])).rejects.toThrow(/NOT NULL constraint failed/);
     expect(sqlite.prepare('SELECT COUNT(*) AS c FROM t').get()).toEqual({ c: 0 });
   });
 

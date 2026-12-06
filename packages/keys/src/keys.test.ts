@@ -29,6 +29,7 @@ import {
   openValue,
   openVault,
   openWelcome,
+  PRF_INPUT_LABEL,
   parseBearer,
   publicKeyFingerprint,
   randomToken,
@@ -302,7 +303,8 @@ describe('the owner’s vault', () => {
     const reopened = await openVault(typed, recoveryWrap);
 
     expect(recoveryKey).toMatch(/^([0-9A-HJKMNP-TV-Z]{4}-){12}[0-9A-HJKMNP-TV-Z]{4}$/);
-    await expect(openAccountKey(reopened, account)).resolves.toBeDefined();
+    const openedAccount = await openAccountKey(reopened, account);
+    expect(toBase64Url(openedAccount.publicKey)).toBe(account.publicKey);
   });
 
   it('refuses a recovery key that is mistyped', async () => {
@@ -378,6 +380,42 @@ describe('the pairing welcome', () => {
     await expect(
       openWelcome({ ...pairing, serviceAccountPublicKey: other.publicKey }, sealedWelcome),
     ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  // Pinned: changing either label strands live passkey unlocks or pairing between CLI and dashboard.
+  it('seals under `baymutt-pairing-welcome` with salt = serviceAccountPublicKey and aad = [credentialId]', async () => {
+    const { pairing, welcome, sealedWelcome } = await setup();
+    const box = fromBase64(sealedWelcome, 'the welcome');
+    const welcomeAesKey = await crypto.subtle.importKey(
+      'raw',
+      Buffer.from(
+        hkdfSync(
+          'sha256',
+          fromBase64(pairing.pairingSecret, 'the pairing secret', 'base64url'),
+          decodePublicKey(pairing.serviceAccountPublicKey, 'the service account key'),
+          'baymutt-pairing-welcome',
+          32,
+        ),
+      ),
+      'AES-GCM',
+      false,
+      ['decrypt'],
+    );
+    const opened = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: box.subarray(0, 12),
+        additionalData: utf8(JSON.stringify([pairing.credentialId])),
+      },
+      welcomeAesKey,
+      box.subarray(12),
+    );
+
+    expect(JSON.parse(new TextDecoder().decode(opened))).toEqual([
+      welcome.accountId,
+      welcome.accountPublicKey,
+    ]);
+    expect(PRF_INPUT_LABEL).toBe('baymutt-prf-v1');
   });
 });
 
@@ -614,15 +652,14 @@ describe('the owner and an environment', () => {
     });
     expect(publicKey).toBe(created.publicKey);
     expect(writeOnly.readWrap).toBeNull();
-    await expect(
-      unwrapEnvironmentKey({
-        wrap: grant.readWrap ?? '',
-        readerKey: reader.privateKey,
-        readerId: reader.credentialId,
-        binding: BINDING,
-        environmentPublicKey: publicKey,
-      }),
-    ).resolves.toBeDefined();
+    const unwrapped = await unwrapEnvironmentKey({
+      wrap: grant.readWrap ?? '',
+      readerKey: reader.privateKey,
+      readerId: reader.credentialId,
+      binding: BINDING,
+      environmentPublicKey: publicKey,
+    });
+    expect(toBase64Url(unwrapped.key.publicKey)).toBe(created.publicKey);
   });
 
   it('grants nothing to a service account the vault did not endorse, or whose key the store swapped', async () => {
