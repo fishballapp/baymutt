@@ -10,7 +10,8 @@ export default defineConfig({
   site: 'https://baymutt.fsh.ba',
   trailingSlash: 'never',
   build: { format: 'file' },
-  integrations: [sitemap(), marketing()],
+  // The dashboard's routes on the same origin.
+  integrations: [sitemap(), marketing({ servedElsewhere: ['/signin', '/signup'] })],
   // The origin's policy is `script-src 'self'`, and Astro inlines a script under this limit.
   vite: { build: { assetsInlineLimit: 0 } },
 });
