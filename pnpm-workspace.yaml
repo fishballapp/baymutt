@@ -27,9 +27,15 @@ minimumReleaseAgeExclude:
 overrides:
   "@types/node": "catalog:"
   "@babel/core": "catalog:"
-  "@react-native/metro-config": 0.86.3
+  "@expo/metro-config": 58.0.24
+  "@expo/metro-runtime": "catalog:"
+  "@react-native/metro-config": 0.88.1
   expo: "catalog:"
+  expo-constants: "catalog:"
   expo-file-system: "catalog:"
+  expo-linking: "catalog:"
+  expo-router: "catalog:"
+  expo-sqlite: "catalog:"
   react-native: "catalog:"
   react-native-gesture-handler: "catalog:"
   react-native-reanimated: "catalog:"
@@ -56,6 +62,7 @@ catalog:
   "@effect/platform-node": 4.0.0
   "@effect/sql-d1": 4.0.0
   "@effect/vitest": 4.0.0
+  "@expo/metro-runtime": ~58.0.17
   "@fontsource-variable/geist-mono": ^5.3.0
   "@fontsource-variable/schibsted-grotesk": ^5.3.0
   "@phosphor-icons/react": ^2.1.10
@@ -69,17 +76,21 @@ catalog:
   better-auth: 1.7.29
   cn: ^0.4.0
   effect: 4.0.0
-  expo: 57.0.22
-  expo-file-system: ~57.0.7
+  expo: 58.1.0
+  expo-constants: ~58.0.16
+  expo-file-system: ~58.0.15
+  expo-linking: ~58.0.17
+  expo-router: ~58.0.33
+  expo-sqlite: ~58.0.18
   node-html-parser: ^9.0.4
   posthog-js: ^1.433.4
   puppeteer: ^25.13.0
-  react-native: 0.86.3
-  react-native-gesture-handler: ~2.32.0
-  react-native-reanimated: 4.5.1
-  react-native-safe-area-context: ~5.7.0
-  react-native-screens: ~4.26.0
-  react-native-worklets: 0.10.1
+  react-native: 0.88.1
+  react-native-gesture-handler: ~3.3.0
+  react-native-reanimated: 4.7.1
+  react-native-safe-area-context: ~5.11.1
+  react-native-screens: ~4.30.1
+  react-native-worklets: 0.13.0
   repojj: ^2026.7.29
   sharp: ^0.35.5
   temporal-polyfill: ^1.0.8
