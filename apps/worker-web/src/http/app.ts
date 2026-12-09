@@ -52,7 +52,8 @@ const DevRoutes = Layer.unwrap(
       Request: Schema.String,
       Result: Schema.Struct({ identifier: Schema.String }),
       execute: email =>
-        sql`SELECT identifier FROM verification WHERE json_extract(value, '$.email') = ${email}
+        sql`SELECT identifier FROM verification
+            WHERE identifier LIKE 'magic-link:%' AND json_extract(value, '$.email') = ${email}
             ORDER BY createdAt DESC LIMIT 1`,
     });
     return HttpRouter.add(
@@ -64,7 +65,8 @@ const DevRoutes = Layer.unwrap(
         );
         return Option.match(yield* latestToken(email).pipe(Effect.orDie), {
           onNone: () => errorResponse(404, { code: 'NotFound', message: `No link for ${email}.` }),
-          onSome: ({ identifier }) => HttpServerResponse.jsonUnsafe({ token: identifier }),
+          onSome: ({ identifier }) =>
+            HttpServerResponse.jsonUnsafe({ token: identifier.replace('magic-link:', '') }),
         });
       }).pipe(
         Effect.catchTag('SchemaError', () =>
