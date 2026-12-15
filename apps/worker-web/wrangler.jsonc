@@ -8,8 +8,8 @@
   "dev": { "port": 8790, "inspector_port": 9240 },
   // dist/ is the landing page (@baymutt/site) at / and the dashboard (@baymutt/web) with its
   // index.html renamed _shell.html, put together by scripts/assemble-assets.ts. /api/* runs the
-  // Worker first; any other path that is not a file reaches the Worker too, which answers it with
-  // the shell through ASSETS (the dashboard's router owns those paths).
+  // Worker first; unmatched paths reach the Worker too, which answers known dashboard routes
+  // (src/dashboard-paths.ts) with _shell.html through ASSETS and lets unknown paths 404.
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

@@ -2,8 +2,9 @@
 /**
  * Puts the landing page (@baymutt/site) and the dashboard (@baymutt/web) into dist/, the one
  * assets directory wrangler.jsonc serves. The landing's index.html is the page at /; the
- * dashboard's index.html becomes _shell.html, which src/index.ts answers every other page path
- * with. _headers, which applies to both, is this package's own.
+ * dashboard's index.html becomes _shell.html, which src/index.ts serves for known dashboard
+ * routes (src/dashboard-paths.ts) while unknown paths 404. _headers, which applies to
+ * both, is this package's own.
  *
  * Both builds must exist: `pnpm -F @baymutt/worker-web build` makes them first. `--allow-missing`
  * (for `wrangler dev`, which only needs the directory) assembles whatever is built.
