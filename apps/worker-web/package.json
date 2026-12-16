@@ -6,12 +6,12 @@
   "type": "module",
   "description": "baymutt's one Worker (baymutt-web): the API under /api/*, Better Auth's sign-in, D1, and the static assets: the landing page at / and the dashboard. It stores ciphertext and can read none of it.",
   "scripts": {
-    "dev": "node scripts/assemble-assets.ts --allow-missing && wrangler d1 migrations apply baymutt --local && wrangler dev --port ${BAYMUTT_WORKER_PORT:-8790} --inspector-port ${BAYMUTT_WORKER_INSPECTOR_PORT:-9240} --var MODE:development --var DEV_ORIGIN:http://localhost:${BAYMUTT_WEB_PORT:-5183} --var BETTER_AUTH_SECRET:local-development-only-never-a-real-secret --var MAIL_SENDER:noreply@localhost --var FORWARD_EMAIL_ALIAS_PASSWORD:unused-in-development",
+    "dev": "node scripts/assemble-assets.ts --allow-missing && cf d1 migrations apply 0883834c-cd8f-4526-803f-2bfcec7a8671 --local && cf dev",
     "build": "pnpm -F @baymutt/site build && pnpm -F @baymutt/web build && node scripts/assemble-assets.ts",
-    "deploy": "pnpm -F @baymutt/varlock-plugin build && pnpm run build && varlock run --include-internal -- cf-deploy --domains baymutt.fsh.ba --migrate",
-    "cf-typegen": "wrangler types",
+    "deploy": "pnpm -F @baymutt/varlock-plugin build && pnpm run build && varlock run --include-internal -- cf-deploy --migrate",
+    "cf-typegen": "cf workers types",
     "test": "vitest run",
-    "check:effect": "effect-tsgo diagnostics --project tsconfig.wrangler.json --format text"
+    "check:effect": "effect-tsgo diagnostics --project tsconfig.worker.json --format text"
   },
   "dependencies": {
     "@baymutt/api": "workspace:*",
@@ -25,13 +25,15 @@
     "effect": "catalog:"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "catalog:",
     "@effect/vitest": "catalog:",
     "@internal/cf-deploy": "workspace:*",
     "@internal/effect-api": "workspace:*",
     "@types/node": "catalog:",
+    "cf": "catalog:",
     "varlock": "catalog:",
-    "vitest": "catalog:",
-    "wrangler": "catalog:"
+    "vite": "catalog:",
+    "vitest": "catalog:"
   },
   "exports": {
     "./testing": "./src/test-support.ts"

@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
@@ -19,7 +19,7 @@ export const pluginFile = fileURLToPath(
 );
 export const workerDir = fileURLToPath(new URL('../../worker-web/', import.meta.url));
 export const varlockBin = join(workerDir, 'node_modules/.bin/varlock');
-export const wranglerBin = join(workerDir, 'node_modules/.bin/wrangler');
+export const cfBin = join(workerDir, 'node_modules/.bin/cf');
 
 export const PHONE = { width: 390, height: 844 };
 
@@ -188,17 +188,20 @@ export const varlockLoads = (
 
 /** SQL on the local D1 the dev Worker uses. Answers the rows of the last statement. */
 export const d1 = (sql: string): ReadonlyArray<Record<string, unknown>> => {
-  const file = join(mkdtempSync(join(tmpdir(), 'baymutt-drive-sql-')), 'run.sql');
-  writeFileSync(file, sql);
   const run = spawnSync(
-    wranglerBin,
-    ['d1', 'execute', 'baymutt', '--local', '--json', '--file', file],
+    cfBin,
+    ['d1', 'raw', '0883834c-cd8f-4526-803f-2bfcec7a8671', '--local', '--sql', sql, '-q'],
     { cwd: workerDir, encoding: 'utf8' },
   );
-  rmSync(dirname(file), { recursive: true, force: true });
-  if (run.status !== 0) fail(`wrangler d1 execute failed: ${run.stderr}${run.stdout}`);
-  const results = JSON.parse(run.stdout) as ReadonlyArray<{ results: Record<string, unknown>[] }>;
-  return results.at(-1)?.results ?? [];
+  if (run.status !== 0) fail(`cf d1 raw failed: ${run.stderr}${run.stdout}`);
+  const results = JSON.parse(run.stdout) as ReadonlyArray<{
+    results: { columns: readonly string[]; rows: readonly (readonly unknown[])[] };
+  }>;
+  const last = results.at(-1)?.results;
+  if (!last) return [];
+  return last.rows.map(row =>
+    Object.fromEntries(last.columns.map((column, index) => [column, row[index]])),
+  );
 };
 
 export const sqlText = (text: string) => `'${text.replaceAll("'", "''")}'`;

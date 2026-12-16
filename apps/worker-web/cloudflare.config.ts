@@ -1,0 +1,50 @@
+import { bindings, defineConfig, triggers } from 'cf/config';
+
+export default defineConfig(({ mode }) => {
+  const isDev = mode === 'development';
+  return {
+    accountId: 'ef1db00eff7bafcb12e7acb5754d1377',
+    worker: {
+      name: 'baymutt-web',
+      entrypoint: './src/index.ts',
+      compatibilityDate: '2026-09-01',
+      compatibilityFlags: ['nodejs_compat'],
+      // Attached on production builds only: omitting domains during `cf dev` keeps local requests
+      // on localhost instead of adopting baymutt.fsh.ba.
+      ...(mode !== 'development' && mode !== 'test' && { domains: ['baymutt.fsh.ba'] }),
+      workersDev: false,
+      previewUrls: false,
+      // dist/ is the landing page (@baymutt/site) at / and the dashboard (@baymutt/web) with its
+      // index.html renamed _shell.html, assembled by scripts/assemble-assets.ts. /api/* runs the
+      // Worker first; unmatched paths reach the Worker too, which answers known dashboard routes
+      // (src/dashboard-paths.ts) with _shell.html through ASSETS and lets unknown paths 404.
+      assets: {
+        runWorkerFirst: ['/api/*'],
+      },
+      // Once a day: what has been in the bin for 30 days is removed for good (src/services/bin.ts).
+      triggers: [triggers.scheduled({ schedule: '17 3 * * *' })],
+      observability: {
+        enabled: true,
+      },
+      env: {
+        ASSETS: bindings.assets(),
+        DB: bindings.d1({
+          name: 'baymutt',
+          id: '0883834c-cd8f-4526-803f-2bfcec7a8671',
+        }),
+        MODE: bindings.text(isDev ? 'development' : 'production'),
+        // The forwardemail alias sign-in links are sent as. Its password is a Worker secret.
+        MAIL_SENDER: bindings.text(isDev ? 'noreply@localhost' : 'noreply@baymutt.fsh.ba'),
+        ...(isDev && {
+          DEV_ORIGIN: bindings.text(`http://localhost:${process.env.BAYMUTT_WEB_PORT ?? '5183'}`),
+          BETTER_AUTH_SECRET: bindings.text('local-development-only-never-a-real-secret'),
+          FORWARD_EMAIL_ALIAS_PASSWORD: bindings.text('unused-in-development'),
+        }),
+        ...(!isDev && {
+          BETTER_AUTH_SECRET: bindings.secret(),
+          FORWARD_EMAIL_ALIAS_PASSWORD: bindings.secret(),
+        }),
+      },
+    },
+  };
+});

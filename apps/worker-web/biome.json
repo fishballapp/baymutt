@@ -12,6 +12,6 @@
     }
   },
   "files": {
-    "includes": ["**", "!worker-configuration.d.ts"]
+    "includes": ["**", "!.cloudflare"]
   }
 }

@@ -7,6 +7,8 @@ dist
 .env.*.local
 
 # Cloudflare Workers local state and dev secrets
+**/.cloudflare/*
+!**/.cloudflare/types/
 .wrangler/
 .dev.vars*
 
