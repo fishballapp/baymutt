@@ -71,8 +71,9 @@ const fakeAuth = (
           });
         }
         const id = crypto.randomUUID();
-        // biome-ignore lint/plugin/no-date: the plugin stores a date as ISO text, as this mirrors.
-        const createdAt = new Date(now()).toISOString();
+        const createdAt = Temporal.Instant.fromEpochMilliseconds(now()).toString({
+          fractionalSecondDigits: 3,
+        });
         insert(sqlite, 'organization', { id, name, slug, createdAt });
         insert(sqlite, 'member', {
           id: crypto.randomUUID(),
@@ -147,8 +148,9 @@ export const testWorld = ({
 
   /** A signed-in user with one passkey, and no account (vault) yet. */
   const user = (id = 'user-1') => {
-    // biome-ignore lint/plugin/no-date: Better Auth's `user` table: its createdAt column is a date, which this fixture writes as the ISO text the adapter stores.
-    const createdAt = new Date(currentNow).toISOString();
+    const createdAt = Temporal.Instant.fromEpochMilliseconds(currentNow).toString({
+      fractionalSecondDigits: 3,
+    });
     insert(sqlite, 'user', {
       id,
       name: id,

@@ -32,8 +32,7 @@ const OrgRowSchema = Schema.Struct({
   createdAt: Schema.String,
 });
 
-// biome-ignore lint/plugin/no-date: this Worker has no Temporal (the runtime gains one at compatibility date 2026-12-01), and parsing the plugin's ISO timestamp is all this needs.
-const epochMillis = (iso: string) => new Date(iso).getTime();
+const epochMillis = (iso: string) => Temporal.Instant.from(iso).epochMilliseconds;
 
 /**
  * How many names one statement of `sealNames` rewrites. Each travels in one JSON parameter (D1 binds

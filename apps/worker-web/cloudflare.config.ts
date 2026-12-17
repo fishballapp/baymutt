@@ -7,8 +7,10 @@ export default defineConfig(({ mode }) => {
     worker: {
       name: 'baymutt-web',
       entrypoint: './src/index.ts',
-      compatibilityDate: '2026-09-01',
-      compatibilityFlags: ['nodejs_compat'],
+      compatibilityDate: '2026-12-01',
+      // Prevent incoming Request.signal aborts from interrupting Effect request fibers (default
+      // flipped on 2026-11-17). `nodejs_compat` is on by default from 2026-08-04.
+      compatibilityFlags: ['disable_request_signal'],
       // Attached on production builds only: omitting domains during `cf dev` keeps local requests
       // on localhost instead of adopting baymutt.fsh.ba.
       ...(mode !== 'development' && mode !== 'test' && { domains: ['baymutt.fsh.ba'] }),

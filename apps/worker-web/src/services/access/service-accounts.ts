@@ -51,8 +51,8 @@ export type NewServiceAccount = {
 };
 
 /** The day a time falls on, in UTC, for a message or the log: `2026-12-01`. */
-// biome-ignore lint/plugin/no-date: this Worker has no Temporal (the runtime gains one at compatibility date 2026-12-01), and one day string is not worth bundling the polyfill.
-export const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+export const dayOf = (at: number) =>
+  Temporal.Instant.fromEpochMilliseconds(at).toZonedDateTimeISO('UTC').toPlainDate().toString();
 
 /** Not a secret comparison (both are hashes of 256 random bits), but equal time costs nothing. */
 const isSameHash = (one: string, other: string): boolean =>
