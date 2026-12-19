@@ -139,29 +139,30 @@ export const signedControlHeaders = async ({
   };
 };
 
-/**
- * A query-presigned PUT URL for `key` that the browser uploads to directly: one `part` of a multipart
- * upload, or without it the whole object. The PUT's `Content-Type` is what R2 stores the object as:
- * unsigned, the browser sets it from the Blob; with `contentType`, the signature binds it, so the PUT
- * must send exactly that type.
- */
-export const presignPutUrl = async ({
+/** A query-presigned URL: everything that authorizes the request rides in its query string. */
+const presignUrl = async ({
+  method,
   creds,
   key,
   expiresInSeconds,
   now,
   part,
   contentType,
+  contentLength,
 }: {
+  method: 'GET' | 'PUT';
   creds: R2Creds;
   key: string;
   expiresInSeconds: number;
   now: number;
   part?: UploadPart | undefined;
   contentType?: string | undefined;
+  contentLength?: number | undefined;
 }): Promise<string> => {
   const { amzDate, dateStamp } = amzDates(now);
+  // Signed headers go in name order.
   const headers: Record<string, string> = {
+    ...(contentLength === undefined ? {} : { 'content-length': String(contentLength) }),
     ...(contentType === undefined ? {} : { 'content-type': contentType }),
     host: creds.host,
   };
@@ -175,7 +176,7 @@ export const presignPutUrl = async ({
     ...(part === undefined ? {} : { partNumber: String(part.partNumber), uploadId: part.uploadId }),
   });
   const canonicalRequest = [
-    'PUT',
+    method,
     canonicalUri(creds, key),
     signedQuery,
     Object.entries(headers)
@@ -187,3 +188,28 @@ export const presignPutUrl = async ({
   const signed = await sign({ creds, amzDate, dateStamp, canonicalRequest });
   return `${objectUrl(creds, key)}?${signedQuery}&X-Amz-Signature=${signed}`;
 };
+
+/**
+ * A query-presigned PUT URL for `key` that the browser uploads to directly: one `part` of a multipart
+ * upload, or without it the whole object. The PUT's `Content-Type` is what R2 stores the object as:
+ * unsigned, the browser sets it from the Blob; with `contentType`, the signature binds it, so the PUT
+ * must send exactly that type. With `contentLength`, the PUT must carry exactly that many bytes: a
+ * browser's `fetch` sets `Content-Length` from the body itself, so the caller sends no header for it.
+ */
+export const presignPutUrl = (options: {
+  creds: R2Creds;
+  key: string;
+  expiresInSeconds: number;
+  now: number;
+  part?: UploadPart | undefined;
+  contentType?: string | undefined;
+  contentLength?: number | undefined;
+}): Promise<string> => presignUrl({ method: 'PUT', ...options });
+
+/** A query-presigned GET URL for `key`: a private object handed to someone else to fetch, briefly. */
+export const presignGetUrl = (options: {
+  creds: R2Creds;
+  key: string;
+  expiresInSeconds: number;
+  now: number;
+}): Promise<string> => presignUrl({ method: 'GET', ...options });

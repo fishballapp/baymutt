@@ -1,6 +1,12 @@
 import * as Redacted from 'effect/Redacted';
 import { describe, expect, it } from 'vitest';
-import { copySource, presignPutUrl, type R2Creds, signedControlHeaders } from './r2-sigv4';
+import {
+  copySource,
+  presignGetUrl,
+  presignPutUrl,
+  type R2Creds,
+  signedControlHeaders,
+} from './r2-sigv4';
 
 const creds: R2Creds = {
   accessKeyId: 'AKIAEXAMPLE0000000000',
@@ -73,6 +79,23 @@ describe('presignPutUrl', () => {
     expect(params.has('uploadId')).toBe(false);
   });
 
+  it('binds a declared content-length, signed in name order', async () => {
+    const presign = (contentLength: number) =>
+      presignPutUrl({
+        creds,
+        key: 'uploads/u/clip.mp4',
+        expiresInSeconds: 3600,
+        now: FIXED,
+        contentType: 'video/mp4',
+        contentLength,
+      });
+    const params = new URL(await presign(1024)).searchParams;
+    expect(params.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
+    expect(params.get('X-Amz-Signature')).not.toBe(
+      new URL(await presign(1025)).searchParams.get('X-Amz-Signature'),
+    );
+  });
+
   it('signs each part number distinctly', async () => {
     const part1 = await presignPutUrl({
       creds,
@@ -125,6 +148,27 @@ describe('signedControlHeaders', () => {
     });
     expect(headers.Authorization).toMatch(
       /SignedHeaders=cf-copy-destination-if-none-match;host;x-amz-content-sha256;x-amz-copy-source;x-amz-date, Signature=[0-9a-f]{64}$/,
+    );
+  });
+});
+
+describe('presignGetUrl', () => {
+  it('matches an independent SigV4 signer for a short-lived read', async () => {
+    const url = await presignGetUrl({
+      creds,
+      key: 'users/u 1/clip.mp4',
+      expiresInSeconds: 900,
+      now: FIXED,
+    });
+    expect(url).toContain(
+      'https://acc123.r2.cloudflarestorage.com/media-bucket/users/u%201/clip.mp4?',
+    );
+    const params = new URL(url).searchParams;
+    expect(params.get('X-Amz-Expires')).toBe('900');
+    expect(params.get('X-Amz-SignedHeaders')).toBe('host');
+    // Checked against a node:crypto SigV4 signer written apart from this one.
+    expect(params.get('X-Amz-Signature')).toBe(
+      'b30fb55e22a0edb4b6f073b2711876d21983af8cd95673bf9e4fdcf1d3d7e4db',
     );
   });
 });
