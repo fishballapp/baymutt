@@ -17,6 +17,7 @@ import {
   generateEnvironmentKey,
   generateRecoveryKey,
   grantToTrustedReader,
+  importPrivateKey,
   type NamesKey,
   nameIndex,
   type OwnedEnvironment,
@@ -29,6 +30,7 @@ import {
   recoveryVaultKey,
   rewrapDek,
   rewrapNamesKey,
+  sealItemNote,
   sealName,
   sealNote,
   sealValue,
@@ -60,7 +62,7 @@ import * as TestClock from 'effect/testing/TestClock';
 import * as TestConsole from 'effect/testing/TestConsole';
 import { CliLayer, cli } from './app.ts';
 import { ASK_JSON_SCHEMA } from './ask-schema.ts';
-import { keepAsk } from './asks.ts';
+import { keepAsk, readAsk } from './asks.ts';
 import { loadValues } from './environments.ts';
 import { Reported } from './errors.ts';
 import { KeyStore, Platform } from './key-store.ts';
@@ -341,6 +343,9 @@ const isUuid = (text: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(text);
 
 type AskEnvironment = {
+  item: number;
+  isSkipped: boolean;
+  note: string | null;
   environmentId: string;
   environmentName: string | null;
   environmentSealedName: string | null;
@@ -431,6 +436,78 @@ const makeOwner = async (world: TestWorld) => {
     return environment;
   };
   const namesKeyOf = (orgId: string) => sealedOrgs().find(org => org.id === orgId)?.key ?? null;
+
+  const sealSkippedItems = async ({
+    ask,
+    step,
+    stepIndex,
+    decision,
+    loginPublicKey,
+    skipped,
+  }: {
+    readonly ask: StoredAsk;
+    readonly step: StoredAsk['steps'][number];
+    readonly stepIndex: number;
+    readonly decision: 'approved' | 'rejected';
+    readonly loginPublicKey: string;
+    readonly skipped: ReadonlyArray<{ readonly item: number; readonly reason?: string }>;
+  }) => {
+    if (skipped.length === 0) return {};
+    const namesKey = namesKeyOf(ask.org.id);
+    const bindingOf = async (itemIndex: number) => {
+      if (step.type === 'secrets') {
+        const entry = (step.items ?? []).find(each => each.item === itemIndex);
+        if (entry === undefined || entry.name === undefined) {
+          throw new Error(`step ${stepIndex} has no secret item ${itemIndex}`);
+        }
+        const sealedName = entry.sealedName ?? null;
+        const openedName =
+          sealedName === null
+            ? entry.name
+            : await openName(namesKey, {
+                scopeId: entry.environmentId,
+                stored: { name: entry.name, sealedName },
+              });
+        return {
+          askId: ask.id,
+          stepIndex,
+          itemIndex,
+          decision,
+          environmentId: entry.environmentId,
+          name: openedName,
+        };
+      }
+      const envItems = (() => {
+        if (step.type === 'access') return step.read ?? [];
+        if (step.type === 'change') return [...(step.read ?? []), ...(step.giveBack ?? [])];
+        return step.items ?? [];
+      })();
+      const entry = envItems.find(each => each.item === itemIndex);
+      if (entry === undefined) throw new Error(`step ${stepIndex} has no item ${itemIndex}`);
+      return {
+        askId: ask.id,
+        stepIndex,
+        itemIndex,
+        decision,
+        environmentId: entry.environmentId,
+      };
+    };
+    return {
+      skipped: await Promise.all(
+        skipped.map(async ({ item, reason }) => ({
+          item,
+          ...(reason !== undefined && {
+            note: await sealItemNote({
+              accountKey: keys.accountKey,
+              loginPublicKey,
+              item: await bindingOf(item),
+              note: reason,
+            }),
+          }),
+        })),
+      ),
+    };
+  };
 
   const owned = async (id: string): Promise<OwnedEnvironment> => {
     const { memberWrap, memberProof, keyVersion, creator } = await api<{
@@ -589,10 +666,12 @@ const makeOwner = async (world: TestWorld) => {
         note,
         pasted = {},
         expiresAt,
+        skipped = [],
       }: {
         readonly note?: string;
         readonly pasted?: Record<string, string>;
         readonly expiresAt?: number | null;
+        readonly skipped?: ReadonlyArray<{ readonly item: number; readonly reason?: string }>;
       } = {},
     ) => {
       const ask = await api<StoredAsk>('GET', `/asks/${id}`);
@@ -611,6 +690,15 @@ const makeOwner = async (world: TestWorld) => {
               }),
             };
       const namesKey = namesKeyOf(ask.org.id);
+      const skippedSet = new Set(skipped.map(entry => entry.item));
+      const sealedSkipped = await sealSkippedItems({
+        ask,
+        step,
+        stepIndex: index,
+        decision: 'approved',
+        loginPublicKey: maker.publicKey,
+        skipped,
+      });
       const readGrants = async (
         reader: { id: string; publicKey: string },
         read: ReadonlyArray<{ environmentId: string }>,
@@ -630,7 +718,9 @@ const makeOwner = async (world: TestWorld) => {
       });
       const answer = await (async () => {
         if (step.type === 'environments') {
-          const creates = (step.items ?? []).filter(({ op }) => op === 'create');
+          const creates = (step.items ?? []).filter(
+            ({ op, item }) => op === 'create' && !skippedSet.has(item),
+          );
           return {
             type: step.type,
             creates: await Promise.all(
@@ -674,13 +764,15 @@ const makeOwner = async (world: TestWorld) => {
             if (step.type === 'change' && step.end === 'keep') return {};
             return { expiresAt: asked === null ? null : world.now() + (asked ?? 0) };
           })();
-          return { type: step.type, ...end, ...(await readGrants(reader, step.read ?? [])) };
+          const keptRead = (step.read ?? []).filter(({ item }) => !skippedSet.has(item));
+          return { type: step.type, ...end, ...(await readGrants(reader, keptRead)) };
         }
         const items = step.items ?? [];
         return {
           type: step.type,
           values: await Promise.all(
             items.flatMap((item, position) => {
+              if (skippedSet.has(item.item)) return [];
               const { nextVersion, keyVersion } = item;
               if (typeof nextVersion !== 'number' || typeof keyVersion !== 'number') return [];
               return [
@@ -732,15 +824,24 @@ const makeOwner = async (world: TestWorld) => {
       return api<StoredAsk>('POST', `/asks/${id}/steps/${index}/approve`, {
         ...answer,
         ...sealedNote,
+        ...sealedSkipped,
       });
     },
-    /** What the ask page does on Reject, with a note for the agent if one is given. */
-    rejectStep: async (id: string, index: number, { note }: { readonly note?: string } = {}) => {
+    /** What the ask page does on Reject, with a note and per-item skip reasons if given. */
+    rejectStep: async (
+      id: string,
+      index: number,
+      {
+        note,
+        skipped = [],
+      }: {
+        readonly note?: string;
+        readonly skipped?: ReadonlyArray<{ readonly item: number; readonly reason?: string }>;
+      } = {},
+    ) => {
       const ask = await api<StoredAsk>('GET', `/asks/${id}`);
       const maker = await endorsedReader(keys, ask.maker);
-      return api<StoredAsk>(
-        'POST',
-        `/asks/${id}/steps/${index}/reject`,
+      const sealedNote =
         note === undefined
           ? {}
           : {
@@ -750,8 +851,21 @@ const makeOwner = async (world: TestWorld) => {
                 step: { askId: id, stepIndex: index, decision: 'rejected' },
                 note,
               }),
-            },
-      );
+            };
+      const step = ask.steps[index];
+      if (step === undefined) throw new Error(`ask ${id} has no step ${index}`);
+      const sealedSkipped = await sealSkippedItems({
+        ask,
+        step,
+        stepIndex: index,
+        decision: 'rejected',
+        loginPublicKey: maker.publicKey,
+        skipped,
+      });
+      return api<StoredAsk>('POST', `/asks/${id}/steps/${index}/reject`, {
+        ...sealedNote,
+        ...sealedSkipped,
+      });
     },
     /**
      * An org as a store from before 0.8 left it: names as written, no names key. What the owner's
@@ -2687,6 +2801,520 @@ describe('a change step', () => {
           .get(id, held.ask, globex.ask),
       ).toEqual({ n: 0 });
     }),
+  );
+});
+
+describe('per-item skipping', () => {
+  it.effect(
+    'reports skipped items with opened reasons on approved secrets and environments steps',
+    () =>
+      Effect.gen(function* () {
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(() => owner.createEnvironment('acme/app/staging'));
+
+        const id = yield* asked(world, laptop, {
+          steps: [
+            {
+              type: 'environments',
+              items: [
+                { op: 'create', environment: 'acme/app/preview' },
+                { op: 'delete', environment: 'acme/app/staging' },
+              ],
+            },
+            {
+              type: 'secrets',
+              items: [
+                { op: 'generate', environment: 'acme/app/preview', name: 'KEPT_TOKEN' },
+                { op: 'paste', environment: 'acme/app/preview', name: 'SKIPPED_KEY' },
+              ],
+            },
+          ],
+        });
+        yield* Effect.promise(async () => {
+          await owner.approveStep(id, 0, {
+            skipped: [{ item: 1, reason: 'Staging is still in use.' }],
+          });
+          await owner.approveStep(id, 1, {
+            skipped: [{ item: 1, reason: 'Rotating this key tomorrow.' }],
+          });
+        });
+
+        const waited = yield* wait(world, laptop, id);
+        expect(waited.exitCode).toBe(0);
+        expect(waited.lines).toEqual([
+          {
+            ask: id,
+            index: 0,
+            type: 'environments',
+            status: 'approved',
+            skipped: [
+              {
+                item: 1,
+                op: 'delete',
+                environment: 'acme/app/staging',
+                reason: 'Staging is still in use.',
+              },
+            ],
+          },
+          {
+            ask: id,
+            index: 1,
+            type: 'secrets',
+            status: 'approved',
+            skipped: [
+              {
+                item: 1,
+                op: 'paste',
+                environment: 'acme/app/preview',
+                name: 'SKIPPED_KEY',
+                reason: 'Rotating this key tomorrow.',
+              },
+            ],
+          },
+        ]);
+        const secrets = (yield* run(world, laptop, ['secret', 'list', 'acme/app/preview'])).json
+          .secrets;
+        expect(secrets.map(({ name }: { name: string }) => name)).toEqual(['KEPT_TOKEN']);
+      }),
+  );
+
+  it.effect(
+    'verifies partial access grants and refuses an approved access step with every item skipped',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(async () => {
+          await owner.createEnvironment('acme/app/staging');
+          await owner.createEnvironment('acme/app/production');
+          await owner.set('acme/app/staging', 'API_KEY', 'staging-secret');
+          await owner.set('acme/app/production', 'API_KEY', 'prod-secret');
+        });
+
+        const partialId = yield* asked(world, laptop, {
+          steps: [{ type: 'access', read: ['acme/app/staging', 'acme/app/production'] }],
+        });
+        yield* Effect.promise(() =>
+          owner.approveStep(partialId, 0, {
+            skipped: [{ item: 1, reason: 'No production read for this task.' }],
+          }),
+        );
+
+        const waited = yield* wait(world, laptop, partialId);
+        expect(waited.exitCode).toBe(0);
+        expect(waited.lines[0]).toMatchObject({
+          ask: partialId,
+          index: 0,
+          type: 'access',
+          status: 'approved',
+          environments: ['acme/app/staging'],
+          skipped: [
+            {
+              item: 1,
+              environment: 'acme/app/production',
+              reason: 'No production read for this task.',
+            },
+          ],
+        });
+        const agent = withKeyFile(laptop, waited.lines[0].keyFile);
+        expect(yield* load(world, agent, 'acme/app/staging')).toEqual({
+          API_KEY: 'staging-secret',
+        });
+        expect(yield* isRefused(load(world, agent, 'acme/app/production'))).toBe(true);
+
+        // A store forging all-skipped on an approved access step is refused with integrity error.
+        const forgedId = yield* asked(world, laptop, {
+          steps: [{ type: 'access', read: ['acme/app/staging'] }],
+        });
+        const forgedKeyId = (yield* Effect.promise(() => owner.ask(forgedId))).steps[0]?.key?.id;
+        world.sqlite
+          .prepare("UPDATE ask_step SET status = 'approved', resolved_at = 1 WHERE ask_id = ?")
+          .run(forgedId);
+        world.sqlite
+          .prepare("UPDATE ask_item SET status = 'skipped' WHERE ask_id = ?")
+          .run(forgedId);
+
+        const refused = yield* wait(world, laptop, forgedId);
+        expect(refused.exitCode).toBe(8);
+        expect(refused.lines[0].error.message).toContain(
+          'kept environments do not match what was asked here',
+        );
+        expect(yield* fs.exists(`${keysOf(laptop)}/${forgedKeyId ?? ''}`)).toBe(true);
+      }),
+  );
+
+  it.effect('verifies kept reads and give-backs on a partially skipped change step', () =>
+    Effect.gen(function* () {
+      const { world, owner, laptop } = yield* paired;
+      yield* Effect.promise(async () => {
+        await owner.createEnvironment('acme/app/staging');
+        await owner.createEnvironment('acme/app/preview');
+        await owner.createEnvironment('acme/app/production');
+        await owner.createEnvironment('acme/app/legacy');
+        await owner.set('acme/app/preview', 'TOKEN', 'preview-token');
+      });
+      const held = yield* askApproved(world, owner, laptop, 'acme/app/staging', 'acme/app/legacy');
+
+      const id = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'change',
+            key: held.id,
+            read: ['acme/app/preview', 'acme/app/production'],
+            giveBack: ['acme/app/staging', 'acme/app/legacy'],
+          },
+        ],
+      });
+      // Positions: 0 read preview, 1 read production, 2 give-back staging, 3 give-back legacy.
+      yield* Effect.promise(() =>
+        owner.approveStep(id, 0, {
+          skipped: [
+            { item: 1, reason: 'Keep production off this key.' },
+            { item: 2, reason: 'You still need staging.' },
+          ],
+        }),
+      );
+
+      const waited = yield* wait(world, laptop, id);
+      expect(waited.exitCode).toBe(0);
+      expect(waited.lines[0]).toMatchObject({
+        ask: id,
+        index: 0,
+        type: 'change',
+        status: 'approved',
+        key: held.id,
+        environments: expect.arrayContaining(['acme/app/staging', 'acme/app/preview']),
+        skipped: [
+          {
+            item: 1,
+            op: 'read',
+            environment: 'acme/app/production',
+            reason: 'Keep production off this key.',
+          },
+          {
+            item: 2,
+            op: 'give-back',
+            environment: 'acme/app/staging',
+            reason: 'You still need staging.',
+          },
+        ],
+      });
+      expect(waited.lines[0].environments).toHaveLength(2);
+      expect(waited.lines[0]).not.toHaveProperty('unchecked');
+      expect(yield* load(world, held.agent, 'acme/app/preview')).toEqual({
+        TOKEN: 'preview-token',
+      });
+      expect(yield* isRefused(load(world, held.agent, 'acme/app/legacy'))).toBe(true);
+
+      // A skipped give-back with no verified owner reason reports `unchecked`, and a store marking
+      // a still-readable environment as skipped on access or change fails with integrity (exit 8).
+      const unreasonedId = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'change',
+            key: held.id,
+            read: ['acme/app/production'],
+            giveBack: ['acme/app/staging'],
+          },
+        ],
+      });
+      yield* Effect.promise(() =>
+        owner.approveStep(unreasonedId, 0, {
+          skipped: [{ item: 1 }],
+        }),
+      );
+      const unreasoned = yield* wait(world, laptop, unreasonedId);
+      expect(unreasoned.exitCode).toBe(0);
+      expect(unreasoned.lines[0]).toMatchObject({
+        status: 'approved',
+        environments: expect.arrayContaining([
+          'acme/app/staging',
+          'acme/app/preview',
+          'acme/app/production',
+        ]),
+        unchecked: expect.stringContaining('no verified owner reason'),
+      });
+
+      const lyingAccessId = yield* asked(world, laptop, {
+        steps: [{ type: 'access', read: ['acme/app/staging', 'acme/app/production'] }],
+      });
+      yield* Effect.promise(() => owner.approveStep(lyingAccessId, 0));
+      world.sqlite
+        .prepare(
+          "UPDATE ask_item SET status = 'skipped' WHERE ask_id = ? AND step_position = 0 AND position = 1",
+        )
+        .run(lyingAccessId);
+      const lyingAccess = yield* wait(world, laptop, lyingAccessId);
+      expect(lyingAccess.exitCode).toBe(8);
+      expect(lyingAccess.lines[0].error.message).toContain(
+        'skipped an environment that it can read',
+      );
+    }),
+  );
+
+  it.effect('refuses a store that swaps two secrets’ names in an ask answer', () =>
+    Effect.gen(function* () {
+      const { world, owner, laptop } = yield* paired;
+      yield* Effect.promise(() => owner.createEnvironment('acme/app'));
+      const id = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              { op: 'generate', environment: 'acme/app', name: 'FIRST_SECRET' },
+              { op: 'generate', environment: 'acme/app', name: 'SECOND_SECRET' },
+            ],
+          },
+        ],
+      });
+      yield* Effect.promise(() => owner.approveStep(id, 0, { skipped: [{ item: 0 }] }));
+
+      const swappedWorld: TestWorld = {
+        ...world,
+        fetch: async (input, init) => {
+          const response = await world.fetch(new Request(input, init));
+          const text = await response.text();
+          const body = JSON.parse(text);
+          if (Array.isArray(body?.steps) && Array.isArray(body.steps[0]?.items)) {
+            const [first, second] = body.steps[0].items;
+            body.steps[0].items = [
+              { ...first, name: second.name, sealedName: second.sealedName },
+              { ...second, name: first.name, sealedName: first.sealedName },
+            ];
+          }
+          return new Response(JSON.stringify(body), {
+            status: response.status,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      };
+      expect((yield* wait(swappedWorld, laptop, id)).exitCode).toBe(8);
+    }),
+  );
+
+  it.effect('never shows a forged item skip reason and reports reasonError instead', () =>
+    Effect.gen(function* () {
+      const { world, owner, laptop } = yield* paired;
+      yield* Effect.promise(() => owner.createEnvironment('acme/app'));
+      const id = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              { op: 'generate', environment: 'acme/app', name: 'KEPT' },
+              { op: 'generate', environment: 'acme/app', name: 'SKIPPED_WRONG_INDEX' },
+              { op: 'generate', environment: 'acme/app', name: 'SKIPPED_WRONG_KEY' },
+            ],
+          },
+          {
+            type: 'secrets',
+            items: [{ op: 'generate', environment: 'acme/app', name: 'REJECTED_ITEM' }],
+          },
+        ],
+      });
+      yield* Effect.promise(async () => {
+        await owner.approveStep(id, 0, {
+          skipped: [
+            { item: 1, reason: 'Real reason on item 1.' },
+            { item: 2, reason: 'Real reason on item 2.' },
+          ],
+        });
+        await owner.rejectStep(id, 1, {
+          skipped: [{ item: 0, reason: 'Rejected item reason.' }],
+        });
+      });
+
+      // Forgery 1: swap item 1's valid note onto item 2 (wrong item index).
+      // Forgery 2: seal a note with an untrusted key onto item 1.
+      const askRow = yield* Effect.promise(() => owner.ask(id));
+      const appEnvId = askRow.steps[0]?.items?.[1]?.environmentId ?? '';
+      const stranger = yield* Effect.promise(async () => {
+        const pair = await generateEnvironmentKey();
+        return importPrivateKey(pair.privateKey, 'a stranger');
+      });
+      const wrongKeyNote = yield* Effect.promise(() =>
+        sealItemNote({
+          accountKey: stranger,
+          loginPublicKey: askRow.maker.publicKey,
+          item: {
+            askId: id,
+            stepIndex: 0,
+            itemIndex: 1,
+            decision: 'approved',
+            environmentId: appEnvId,
+            name: 'SKIPPED_WRONG_INDEX',
+          },
+          note: 'Forged by stranger.',
+        }),
+      );
+      // Forgery 3: copy the rejected step's item note onto an approved step (wrong decision).
+      world.sqlite
+        .prepare(
+          `UPDATE ask_item
+           SET note = (SELECT note FROM ask_item WHERE ask_id = ? AND step_position = 0 AND position = 1)
+           WHERE ask_id = ? AND step_position = 0 AND position = 2`,
+        )
+        .run(id, id);
+      world.sqlite
+        .prepare(
+          'UPDATE ask_item SET note = ? WHERE ask_id = ? AND step_position = 0 AND position = 1',
+        )
+        .run(wrongKeyNote, id);
+      world.sqlite
+        .prepare("UPDATE ask_step SET status = 'approved' WHERE ask_id = ? AND position = 1")
+        .run(id);
+
+      const waited = yield* wait(world, laptop, id);
+      expect(waited.exitCode).toBe(0);
+      expect(waited.stdout).not.toContain('Forged by stranger.');
+      expect(waited.stdout).not.toContain('Real reason on item 1.');
+      expect(waited.stdout).not.toContain('Rejected item reason.');
+      expect(waited.lines[0].skipped).toEqual([
+        {
+          item: 1,
+          op: 'generate',
+          environment: 'acme/app',
+          name: 'SKIPPED_WRONG_INDEX',
+          reasonError: expect.stringContaining('could not be verified'),
+        },
+        {
+          item: 2,
+          op: 'generate',
+          environment: 'acme/app',
+          name: 'SKIPPED_WRONG_KEY',
+          reasonError: expect.stringContaining('could not be verified'),
+        },
+      ]);
+      expect(waited.lines[1].skipped).toEqual([
+        {
+          item: 0,
+          op: 'generate',
+          environment: 'acme/app',
+          name: 'REJECTED_ITEM',
+          reasonError: expect.stringContaining('could not be verified'),
+        },
+      ]);
+    }),
+  );
+
+  it.effect('reports per-item skip reasons on a rejected step and exits 4', () =>
+    Effect.gen(function* () {
+      const { world, owner, laptop } = yield* paired;
+      yield* Effect.promise(() => owner.createEnvironment('acme/app'));
+      const id = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              { op: 'generate', environment: 'acme/app', name: 'FIRST' },
+              { op: 'generate', environment: 'acme/app', name: 'SECOND' },
+            ],
+          },
+        ],
+      });
+      yield* Effect.promise(() =>
+        owner.rejectStep(id, 0, {
+          note: 'Try again after cleanup.',
+          skipped: [{ item: 1, reason: 'SECOND is deprecated.' }],
+        }),
+      );
+
+      const rejected = yield* wait(world, laptop, id);
+      expect(rejected.exitCode).toBe(4);
+      expect(rejected.lines).toEqual([
+        {
+          ask: id,
+          index: 0,
+          type: 'secrets',
+          status: 'rejected',
+          note: 'Try again after cleanup.',
+          skipped: [
+            {
+              item: 1,
+              op: 'generate',
+              environment: 'acme/app',
+              name: 'SECOND',
+              reason: 'SECOND is deprecated.',
+            },
+          ],
+        },
+      ]);
+    }),
+  );
+
+  it.effect(
+    'decodes a legacy .ask file without items and refuses mismatched store items when kept',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(async () => {
+          await owner.createEnvironment('acme/app/staging');
+          await owner.createEnvironment('acme/app/production');
+        });
+        const id = yield* asked(world, laptop, {
+          steps: [{ type: 'access', read: ['acme/app/staging', 'acme/app/production'] }],
+        });
+        const recordPath = `${keysOf(laptop)}/${id}.ask`;
+        const keptWithItems = JSON.parse(yield* fs.readFileString(recordPath));
+
+        // With items kept: a store answering with a fabricated item list is refused (exit 8).
+        const forgedItemsWorld: TestWorld = {
+          ...world,
+          fetch: async (input, init) => {
+            const response = await world.fetch(new Request(input, init));
+            const text = await response.text();
+            const body = JSON.parse(text);
+            if (Array.isArray(body?.steps) && Array.isArray(body.steps[0]?.read)) {
+              body.steps[0].read = [
+                { ...body.steps[0].read[0], environmentId: crypto.randomUUID() },
+                body.steps[0].read[1],
+              ];
+            }
+            return new Response(JSON.stringify(body), {
+              status: response.status,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        };
+        expect((yield* wait(forgedItemsWorld, laptop, id)).exitCode).toBe(8);
+
+        // Legacy `.ask` file written before `items` existed: decodes and finishes cleanly.
+        const legacy = {
+          id: keptWithItems.id,
+          steps: keptWithItems.steps.map(
+            ({ asked: { items: _omitted, ...askedStep } }: { asked: Record<string, unknown> }) => ({
+              asked: askedStep,
+            }),
+          ),
+        };
+        yield* fs.writeFileString(recordPath, `${JSON.stringify(legacy)}\n`, { mode: 0o600 });
+        const decoded = yield* withSeat(
+          world,
+          laptop,
+          readAsk(id).pipe(Effect.provide(Settings.layer)),
+        );
+        expect(decoded._tag).toBe('Some');
+
+        yield* Effect.promise(() =>
+          owner.approveStep(id, 0, {
+            skipped: [{ item: 1, reason: 'Legacy ask skip reason.' }],
+          }),
+        );
+        const waited = yield* wait(world, laptop, id);
+        expect(waited.exitCode).toBe(0);
+        expect(waited.lines[0]).toMatchObject({
+          status: 'approved',
+          environments: ['acme/app/staging'],
+          skipped: [
+            {
+              item: 1,
+              environment: 'acme/app/production',
+              reason: 'Legacy ask skip reason.',
+            },
+          ],
+        });
+      }),
   );
 });
 

@@ -49,9 +49,11 @@ jobs:
 
   # No token: npm trusted publishing over the workflow's OIDC identity, configured per package on
   # npmjs.com. Every other package is private and never publishes.
+  # Publish only after the Worker deploy succeeds, so npm never ships a CLI that expects a newer API
+  # before the Worker serves it.
   publish:
     name: Publish to npm
-    needs: gates
+    needs: deploy
     # GitHub-hosted on purpose: npm trusted publishing does not work on self-hosted runners.
     runs-on: ubuntu-latest
     timeout-minutes: 10

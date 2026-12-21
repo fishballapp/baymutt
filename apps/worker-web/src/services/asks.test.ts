@@ -23,13 +23,19 @@ const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
 
 type Item = {
-  op: string;
+  item: number;
+  op?: string;
   environmentId: string;
   environmentName: string | null;
   name?: string;
   nextVersion?: number | null;
   keyVersion?: number | null;
   value?: string | null;
+  sealedHint?: string | null;
+  isSkipped: boolean;
+  note: string | null;
+  waitsFor: number[];
+  isUnavailable: boolean;
 };
 type Step = {
   type: string;
@@ -40,6 +46,8 @@ type Step = {
   waitsFor: number[];
   canOnlyReject: boolean;
   items?: Item[];
+  read?: Item[];
+  giveBack?: Item[];
   key?: { id: string; expiresAt: number | null; keyVoucher: string | null };
   holds?: { environmentId: string }[];
 };
@@ -136,22 +144,25 @@ const setup = async () => {
     ...extra,
   });
 
-  /** The owner's browser sealing each value of a secrets step for the slot the page shows. */
-  const sealing = (step: Step) => ({
-    type: 'secrets',
-    values: (step.items ?? []).flatMap((item, index) =>
-      item.nextVersion === undefined || item.nextVersion === null
-        ? []
-        : [
-            {
-              item: index,
-              version: item.nextVersion,
-              keyVersion: item.keyVersion,
-              ciphertext: sealedLike(`value-${index}`, 96),
-            },
-          ],
-    ),
-  });
+  /** The owner's browser sealing each kept value of a secrets step for the slot the page shows. */
+  const sealing = (step: Step, skip: ReadonlyArray<number> = []) => {
+    const skipped = new Set(skip);
+    return {
+      type: 'secrets',
+      values: (step.items ?? []).flatMap(item =>
+        skipped.has(item.item) || item.nextVersion === undefined || item.nextVersion === null
+          ? []
+          : [
+              {
+                item: item.item,
+                version: item.nextVersion,
+                keyVersion: item.keyVersion,
+                ciphertext: sealedLike(`value-${item.item}`, 96),
+              },
+            ],
+      ),
+    };
+  };
 
   const secrets = async (environmentId: string) =>
     (
@@ -1193,5 +1204,621 @@ describe('an hour on', () => {
         .prepare('SELECT revoked_at IS NOT NULL AS revoked FROM credential WHERE id = ?')
         .get(key.payload.id),
     ).toEqual({ revoked: 1 });
+  });
+});
+
+describe('skipping items', () => {
+  it('skips any secrets operation without applying it, clears sealed inputs, and tolerates conflicts on skipped items', async () => {
+    const world = await setup();
+    const {
+      w,
+      owner,
+      staging,
+      login,
+      asked,
+      approve,
+      read,
+      sealing,
+      secrets,
+      write,
+      secretName,
+      pair,
+      serviceAccount,
+    } = world;
+    await write(staging, 'KEEP_GEN', 1);
+    await write(staging, 'SKIP_GEN', 1);
+    await write(staging, 'SKIP_DEL', 1);
+    await write(staging, 'SKIP_RESTORE', 1);
+    await ok(
+      w,
+      'DELETE',
+      `/environments/${staging}/secrets/${secretName(staging, 'SKIP_RESTORE')}`,
+      owner,
+    );
+    await write(staging, 'SKIP_ROLLBACK', 1);
+    await write(staging, 'SKIP_ROLLBACK', 2);
+
+    const slot = (name: string) => ({ environmentId: staging, name: secretName(staging, name) });
+    const fresh = (name: string) => ({ ...slot(name), sealedName: sealedOf(name) });
+    const ask = await asked([
+      {
+        type: 'secrets',
+        items: [
+          { op: 'set', ...fresh('SKIP_SET'), value: sealedLike('proposed-skip') },
+          { op: 'paste', ...fresh('SKIP_PASTE'), sealedHint: sealedLike('hint-skip') },
+          { op: 'generate', ...fresh('SKIP_GEN') },
+          { op: 'delete', ...slot('SKIP_DEL') },
+          { op: 'restore', ...slot('SKIP_RESTORE') },
+          { op: 'rollback', ...slot('SKIP_ROLLBACK'), version: 1 },
+          { op: 'generate', ...fresh('KEEP_GEN') },
+        ],
+      },
+    ]);
+    const shown = (await read(ask.id)).steps[0] as Step;
+    // Advance a skipped secret after the page read it: its version conflict must not block approval.
+    await write(staging, 'SKIP_GEN', 2);
+
+    const setReason = sealedLike('not needed yet', 80);
+    const pasteReason = sealedLike('will paste later', 80);
+    const skip = [0, 1, 2, 3, 4, 5];
+    expect(
+      await approve(ask.id, 0, {
+        ...sealing(shown, skip),
+        skipped: [
+          { item: 0, note: setReason },
+          { item: 1, note: pasteReason },
+          { item: 2 },
+          { item: 3 },
+          { item: 4 },
+          { item: 5 },
+        ],
+      }),
+    ).toMatchObject({ status: 200 });
+
+    // Only the kept item was written; every skipped op left its secret untouched.
+    const after = Object.fromEntries((await secrets(staging)).map(s => [s.name, s.currentVersion]));
+    expect(after).toEqual({
+      [secretName(staging, 'KEEP_GEN')]: 2,
+      [secretName(staging, 'SKIP_GEN')]: 2,
+      [secretName(staging, 'SKIP_DEL')]: 1,
+      [secretName(staging, 'SKIP_RESTORE')]: null,
+      [secretName(staging, 'SKIP_ROLLBACK')]: 2,
+    });
+    // Both kept and skipped items have proposed values and hints cleared.
+    expect(
+      w.sqlite
+        .prepare(
+          'SELECT COUNT(*) AS n FROM ask_item WHERE proposed_value IS NOT NULL OR sealed_hint IS NOT NULL',
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+
+    const expectedItems = [
+      { item: 0, isSkipped: true, note: setReason, waitsFor: [], isUnavailable: false },
+      { item: 1, isSkipped: true, note: pasteReason, waitsFor: [], isUnavailable: false },
+      { item: 2, isSkipped: true, note: null, waitsFor: [], isUnavailable: false },
+      { item: 3, isSkipped: true, note: null, waitsFor: [], isUnavailable: false },
+      { item: 4, isSkipped: true, note: null, waitsFor: [], isUnavailable: false },
+      { item: 5, isSkipped: true, note: null, waitsFor: [], isUnavailable: false },
+      { item: 6, isSkipped: false, note: null, waitsFor: [], isUnavailable: false },
+    ];
+    expect(((await read(ask.id)).steps[0] as Step).items).toMatchObject(expectedItems);
+    expect(((await read(ask.id, login.headers)).steps[0] as Step).items).toMatchObject(
+      expectedItems,
+    );
+    // Other actors cannot read the ask or its notes, and notes never land in activity logs.
+    const otherLogin = await pair('desktop');
+    const key = await serviceAccount([staging]);
+    expect(await call(w, 'GET', `/asks/${ask.id}`, otherLogin.headers)).toMatchObject({
+      status: 404,
+    });
+    expect(await call(w, 'GET', `/asks/${ask.id}`, key.headers)).toMatchObject({ status: 404 });
+    const logged = JSON.stringify(w.sqlite.prepare('SELECT * FROM activity_event').all());
+    expect(logged).not.toContain(setReason);
+    expect(logged).not.toContain(pasteReason);
+
+    // Skipping every item of a secrets step is refused: reject the step instead.
+    const single = await asked([
+      { type: 'secrets', items: [{ op: 'generate', ...fresh('ONLY') }] },
+    ]);
+    expect(
+      await approve(single.id, 0, { type: 'secrets', values: [], skipped: [{ item: 0 }] }),
+    ).toMatchObject({
+      status: 400,
+      body: { code: 'InvalidRequestError' },
+    });
+  });
+
+  it('skips creates, deletes and restores in an environments step, ignoring a taken name on a skipped create', async () => {
+    const world = await setup();
+    const { w, owner, production, staging, asked, approve, read, creating, keyPairs, environment } =
+      world;
+    await ok(w, 'DELETE', `/environments/${staging}`, owner);
+    const keepEnv = creating('app/keep');
+    const skipEnv = creating('app/skip');
+    const ask = await asked([
+      {
+        type: 'environments',
+        items: [
+          ...keepEnv.step.items,
+          ...skipEnv.step.items,
+          { op: 'delete', environmentId: production },
+          { op: 'restore', environmentId: staging },
+        ],
+      },
+    ]);
+    // Take the skipped create's name meanwhile: skipping it must still let approval succeed.
+    await environment('app/skip');
+    const note = sealedLike('already made', 80);
+    expect(
+      await approve(ask.id, 0, {
+        ...keyPairs(keepEnv.environmentId),
+        skipped: [{ item: 1, note }, { item: 2 }, { item: 3 }],
+      }),
+    ).toMatchObject({ status: 200 });
+
+    const listed = await ok<{ environments: { id: string }[] }>(w, 'GET', '/environments', owner);
+    expect(listed.environments.map(({ id }) => id)).toContain(keepEnv.environmentId);
+    expect(listed.environments.map(({ id }) => id)).not.toContain(skipEnv.environmentId);
+    expect(listed.environments.map(({ id }) => id)).toContain(production);
+    expect(listed.environments.map(({ id }) => id)).not.toContain(staging);
+    expect(((await read(ask.id)).steps[0] as Step).items).toMatchObject([
+      { item: 0, isSkipped: false, note: null },
+      { item: 1, isSkipped: true, note },
+      { item: 2, isSkipped: true, note: null },
+      { item: 3, isSkipped: true, note: null },
+    ]);
+
+    // Skipping all items in an environments step fails with InvalidRequestError.
+    const another = creating('app/another');
+    const allSkipped = await asked([another.step]);
+    expect(
+      await approve(allSkipped.id, 0, { ...keyPairs(), skipped: [{ item: 0 }] }),
+    ).toMatchObject({
+      status: 400,
+      body: { code: 'InvalidRequestError' },
+    });
+  });
+
+  it('cascades per-item unavailability when an earlier create is skipped', async () => {
+    const world = await setup();
+    const { asked, approve, reject, read, creating, keyPairs, reading, sealing, secrets } = world;
+    const keptEnv = creating('app/new-staging');
+    const skippedEnv = creating('app/new-production');
+    const onlySkippedKey = await newKey('prod-only');
+    const ask = await asked([
+      {
+        type: 'environments',
+        items: [...keptEnv.step.items, ...skippedEnv.step.items],
+      },
+      {
+        type: 'secrets',
+        items: [
+          {
+            op: 'generate',
+            environmentId: keptEnv.environmentId,
+            name: indexOf(keptEnv.environmentId, 'STAGING_KEY'),
+            sealedName: sealedOf('STAGING_KEY'),
+          },
+          {
+            op: 'generate',
+            environmentId: skippedEnv.environmentId,
+            name: indexOf(skippedEnv.environmentId, 'PROD_KEY'),
+            sealedName: sealedOf('PROD_KEY'),
+          },
+        ],
+      },
+      {
+        type: 'access',
+        key: onlySkippedKey.payload,
+        command: null,
+        end: 'never',
+        read: [skippedEnv.environmentId],
+      },
+    ]);
+
+    // Before step 0 is decided, both items in step 1 wait on step 0.
+    expect(((await read(ask.id)).steps[1] as Step).items).toMatchObject([
+      { item: 0, waitsFor: [0], isUnavailable: false },
+      { item: 1, waitsFor: [0], isUnavailable: false },
+    ]);
+
+    // Approve step 0 keeping new-staging and skipping new-production.
+    expect(
+      await approve(ask.id, 0, {
+        ...keyPairs(keptEnv.environmentId),
+        skipped: [{ item: 1 }],
+      }),
+    ).toMatchObject({ status: 200 });
+
+    const afterStep0 = await read(ask.id);
+    const secretsStep = afterStep0.steps[1] as Step;
+    const prodOnlyStep = afterStep0.steps[2] as Step;
+    expect(secretsStep).toMatchObject({ waitsFor: [], canOnlyReject: false });
+    expect(secretsStep.items).toMatchObject([
+      { item: 0, waitsFor: [], isUnavailable: false, nextVersion: 1 },
+      { item: 1, waitsFor: [], isUnavailable: true, nextVersion: null },
+    ]);
+    // Step 2 names only the skipped environment, so every item is unavailable -> canOnlyReject.
+    expect(prodOnlyStep).toMatchObject({ waitsFor: [], canOnlyReject: true });
+    expect(prodOnlyStep.read).toMatchObject([{ item: 0, waitsFor: [], isUnavailable: true }]);
+
+    // Keeping the unavailable item in step 1 is refused.
+    expect(await approve(ask.id, 1, sealing(secretsStep))).toMatchObject({
+      status: 409,
+      body: { code: 'StepNotApprovableError' },
+    });
+    // Skipping the unavailable item lets step 1 succeed for the live environment.
+    expect(
+      await approve(ask.id, 1, {
+        ...sealing(secretsStep, [1]),
+        skipped: [{ item: 1 }],
+      }),
+    ).toMatchObject({ status: 200 });
+    expect(await secrets(keptEnv.environmentId)).toHaveLength(1);
+
+    // Step 2 can only be rejected.
+    expect(await approve(ask.id, 2, reading('access', [skippedEnv.environmentId]))).toMatchObject({
+      status: 409,
+      body: { code: 'StepNotApprovableError' },
+    });
+    expect((await reject(ask.id, 2)).status).toBe(200);
+  });
+
+  it('allows approving ready items immediately by skipping a waiting item while an earlier step is still pending', async () => {
+    const world = await setup();
+    const { staging, asked, approve, read, creating, sealing, secrets } = world;
+    const preview = creating('app/pending-preview');
+    const ask = await asked([
+      preview.step,
+      {
+        type: 'secrets',
+        items: [
+          {
+            op: 'generate',
+            environmentId: staging,
+            name: indexOf(staging, 'READY'),
+            sealedName: sealedOf('READY'),
+          },
+          {
+            op: 'generate',
+            environmentId: preview.environmentId,
+            name: indexOf(preview.environmentId, 'WAITING'),
+            sealedName: sealedOf('WAITING'),
+          },
+        ],
+      },
+    ]);
+    const step1 = (await read(ask.id)).steps[1] as Step;
+    expect(step1).toMatchObject({ waitsFor: [0], canOnlyReject: false });
+    expect(step1.items).toMatchObject([
+      { item: 0, waitsFor: [], isUnavailable: false },
+      { item: 1, waitsFor: [0], isUnavailable: false },
+    ]);
+
+    // Keeping the waiting item fails with StepNotApprovableError.
+    expect(await approve(ask.id, 1, sealing(step1))).toMatchObject({
+      status: 409,
+      body: {
+        code: 'StepNotApprovableError',
+        message: expect.stringContaining('waits for step 0'),
+      },
+    });
+    // Skipping the waiting item succeeds immediately while step 0 remains pending.
+    expect(
+      await approve(ask.id, 1, { ...sealing(step1, [1]), skipped: [{ item: 1 }] }),
+    ).toMatchObject({ status: 200 });
+    const after = await read(ask.id);
+    expect(after.steps[0]).toMatchObject({ status: 'pending' });
+    expect(after.steps[1]).toMatchObject({ status: 'approved' });
+    expect(await secrets(staging)).toHaveLength(1);
+  });
+
+  it('skips environments in an access step and refuses skipping every environment', async () => {
+    const world = await setup();
+    const { w, production, staging, asked, approve, read, reading } = world;
+    const key = await newKey('partial-access');
+    const ask = await asked([
+      {
+        type: 'access',
+        key: key.payload,
+        command: null,
+        end: 'never',
+        read: [production, staging],
+      },
+    ]);
+    // Providing a grant for the skipped environment does not match kept items.
+    expect(
+      await approve(ask.id, 0, {
+        ...reading('access', [production, staging]),
+        skipped: [{ item: 0 }],
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+
+    const note = sealedLike('staging only', 80);
+    expect(
+      await approve(ask.id, 0, {
+        ...reading('access', [staging]),
+        skipped: [{ item: 0, note }],
+      }),
+    ).toMatchObject({ status: 200 });
+    expect(await call(w, 'GET', `/environments/${staging}/bundle`, key.headers)).toMatchObject({
+      status: 200,
+    });
+    expect(await call(w, 'GET', `/environments/${production}/bundle`, key.headers)).toMatchObject({
+      status: 404,
+    });
+    expect(((await read(ask.id)).steps[0] as Step).read).toMatchObject([
+      { item: 0, environmentId: production, isSkipped: true, note },
+      { item: 1, environmentId: staging, isSkipped: false, note: null },
+    ]);
+
+    const key2 = await newKey('all-skipped');
+    const allSkipped = await asked([
+      { type: 'access', key: key2.payload, command: null, end: 'never', read: [staging] },
+    ]);
+    expect(
+      await approve(allSkipped.id, 0, { ...reading('access', []), skipped: [{ item: 0 }] }),
+    ).toMatchObject({
+      status: 400,
+      body: { code: 'InvalidRequestError' },
+    });
+  });
+
+  it('skips reads and giveBacks in a change step, and allows skipping all only when changing expiry', async () => {
+    const world = await setup();
+    const {
+      w,
+      production,
+      staging,
+      login,
+      asked,
+      approve,
+      read,
+      reading,
+      creating,
+      keyPairs,
+      serviceAccount,
+    } = world;
+    const extra = await world.environment('app/extra');
+    const agent = await serviceAccount([staging, extra], { maker: login, name: 'agent' });
+
+    // Skip read[0] (production) and giveBack[1] (extra), keeping giveBack[0] (staging).
+    const partial = await asked([
+      {
+        type: 'change',
+        keyId: agent.id,
+        end: 'keep',
+        read: [production],
+        giveBack: [staging, extra],
+      },
+    ]);
+    expect(partial.steps[0]).toMatchObject({
+      read: [{ item: 0, environmentId: production }],
+      giveBack: [
+        { item: 1, environmentId: staging },
+        { item: 2, environmentId: extra },
+      ],
+    });
+    expect(
+      await approve(partial.id, 0, {
+        ...reading('change', []),
+        skipped: [{ item: 0 }, { item: 2 }],
+      }),
+    ).toMatchObject({ status: 200 });
+    expect(await call(w, 'GET', `/environments/${production}/bundle`, agent.headers)).toMatchObject(
+      { status: 404 },
+    );
+    expect(await call(w, 'GET', `/environments/${staging}/bundle`, agent.headers)).toMatchObject({
+      status: 404,
+    });
+    expect(await call(w, 'GET', `/environments/${extra}/bundle`, agent.headers)).toMatchObject({
+      status: 200,
+    });
+    expect((await read(partial.id)).steps[0]).toMatchObject({
+      read: [{ item: 0, isSkipped: true }],
+      giveBack: [
+        { item: 1, isSkipped: false },
+        { item: 2, isSkipped: true },
+      ],
+    });
+
+    // Skipping all items fails when keeping expiry, and succeeds when changing expiresAt.
+    const expiryOnly = await asked([
+      {
+        type: 'change',
+        keyId: agent.id,
+        end: DAY,
+        read: [production],
+        giveBack: [extra],
+      },
+    ]);
+    expect(
+      await approve(expiryOnly.id, 0, {
+        ...reading('change', []),
+        skipped: [{ item: 0 }, { item: 1 }],
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+    const newEnd = w.now() + 2 * DAY;
+    expect(
+      await approve(expiryOnly.id, 0, {
+        ...reading('change', [], { expiresAt: newEnd }),
+        skipped: [{ item: 0 }, { item: 1 }],
+      }),
+    ).toMatchObject({
+      status: 200,
+      body: { steps: [{ status: 'approved', key: { expiresAt: newEnd } }] },
+    });
+    // Neither read nor giveBack changed.
+    expect(await call(w, 'GET', `/environments/${production}/bundle`, agent.headers)).toMatchObject(
+      { status: 404 },
+    );
+    expect(await call(w, 'GET', `/environments/${extra}/bundle`, agent.headers)).toMatchObject({
+      status: 200,
+    });
+
+    // When every item of a change step is unavailable, canOnlyReject is false if end !== 'keep'.
+    const gone = creating('app/gone-for-change');
+    const keepEnv = creating('app/kept-for-change');
+    const askWithExpiry = await asked([
+      { type: 'environments', items: [...keepEnv.step.items, ...gone.step.items] },
+      { type: 'change', keyId: agent.id, end: 'never', read: [gone.environmentId], giveBack: [] },
+    ]);
+    expect(
+      await approve(askWithExpiry.id, 0, {
+        ...keyPairs(keepEnv.environmentId),
+        skipped: [{ item: 1 }],
+      }),
+    ).toMatchObject({ status: 200 });
+    expect((await read(askWithExpiry.id)).steps[1]).toMatchObject({
+      canOnlyReject: false,
+      read: [{ item: 0, isUnavailable: true }],
+    });
+    expect(
+      await approve(askWithExpiry.id, 1, {
+        ...reading('change', [], { expiresAt: null }),
+        skipped: [{ item: 0 }],
+      }),
+    ).toMatchObject({
+      status: 200,
+      body: { steps: [{}, { status: 'approved', key: { expiresAt: null } }] },
+    });
+  });
+
+  it('preserves per-item skipped notes when rejecting a step', async () => {
+    const world = await setup();
+    const { w, staging, login, asked, reject, read } = world;
+    const ask = await asked([
+      {
+        type: 'secrets',
+        items: [
+          {
+            op: 'set',
+            environmentId: staging,
+            name: indexOf(staging, 'A'),
+            sealedName: sealedOf('A'),
+            value: sealedLike('proposed-a'),
+          },
+          {
+            op: 'paste',
+            environmentId: staging,
+            name: indexOf(staging, 'B'),
+            sealedName: sealedOf('B'),
+            sealedHint: sealedLike('hint-b'),
+          },
+        ],
+      },
+    ]);
+    const stepNote = sealedLike('rejecting step', 80);
+    const itemNote = sealedLike('wrong key name', 80);
+    expect(
+      await reject(ask.id, 0, {
+        note: stepNote,
+        skipped: [{ item: 0, note: itemNote }],
+      }),
+    ).toMatchObject({ status: 200 });
+
+    const expected = {
+      status: 'rejected',
+      note: stepNote,
+      items: [
+        { item: 0, isSkipped: true, note: itemNote, value: null },
+        { item: 1, isSkipped: false, note: null, sealedHint: null },
+      ],
+    };
+    expect((await read(ask.id)).steps[0]).toMatchObject(expected);
+    expect((await read(ask.id, login.headers)).steps[0]).toMatchObject(expected);
+    expect(
+      w.sqlite
+        .prepare(
+          'SELECT COUNT(*) AS n FROM ask_item WHERE proposed_value IS NOT NULL OR sealed_hint IS NOT NULL',
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+  });
+
+  it('rejects malformed skipped payloads on approve and reject', async () => {
+    const world = await setup();
+    const { production, staging, asked, approve, reject, reading } = world;
+    const key = await newKey('bad-skipped');
+    const ask = await asked([
+      {
+        type: 'access',
+        key: key.payload,
+        command: null,
+        end: 'never',
+        read: [production, staging],
+      },
+    ]);
+
+    // Duplicate item index.
+    expect(
+      await approve(ask.id, 0, {
+        ...reading('access', [staging]),
+        skipped: [{ item: 0 }, { item: 0 }],
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+    expect(await reject(ask.id, 0, { skipped: [{ item: 0 }, { item: 0 }] })).toMatchObject({
+      status: 400,
+      body: { code: 'InvalidRequestError' },
+    });
+
+    // Out-of-range item index.
+    expect(
+      await approve(ask.id, 0, {
+        ...reading('access', [production, staging]),
+        skipped: [{ item: 5 }],
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+    expect(await reject(ask.id, 0, { skipped: [{ item: 5 }] })).toMatchObject({
+      status: 400,
+      body: { code: 'InvalidRequestError' },
+    });
+  });
+
+  it('does not block a downstream step on a pending restore whose environment was purged', async () => {
+    const world = await setup();
+    const { w, owner, production, staging, asked, read } = world;
+    await ok(w, 'DELETE', `/environments/${staging}`, owner);
+    const key = await newKey('after-purged-restore');
+    const ask = await asked([
+      { type: 'environments', items: [{ op: 'restore', environmentId: staging }] },
+      {
+        type: 'access',
+        key: key.payload,
+        command: null,
+        end: 'never',
+        read: [production, staging],
+      },
+    ]);
+    expect((await read(ask.id)).steps[1]).toMatchObject({
+      waitsFor: [0],
+      canOnlyReject: false,
+      read: [
+        { item: 0, environmentId: production, waitsFor: [], isUnavailable: false },
+        { item: 1, environmentId: staging, waitsFor: [0], isUnavailable: false },
+      ],
+    });
+
+    // Purging the binned environment makes the pending restore itself unavailable, so step 1 no
+    // longer waits on step 0 and marks staging unavailable while keeping production approvable.
+    const purged = await w.api(`/api/v1/environments/${staging}/purge`, {
+      method: 'POST',
+      headers: owner,
+    });
+    expect(purged.status).toBe(204);
+    const after = await read(ask.id);
+    expect(after.steps[0]).toMatchObject({
+      canOnlyReject: true,
+      items: [{ item: 0, environmentId: staging, isUnavailable: true }],
+    });
+    expect(after.steps[1]).toMatchObject({
+      waitsFor: [],
+      canOnlyReject: false,
+      read: [
+        { item: 0, environmentId: production, waitsFor: [], isUnavailable: false },
+        { item: 1, environmentId: staging, waitsFor: [], isUnavailable: true },
+      ],
+    });
   });
 });

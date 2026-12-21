@@ -1,7 +1,7 @@
 // Asks: what `baymutt ask` makes. A CLI login asks the owner for anything in one org at once: a
 // reason and ordered steps (create, delete or restore environments; a new key that reads; a change
 // to a key it asked for; values to set, paste, generate, delete, roll back or restore). The owner
-// approves or rejects each step whole; nothing a step names happens before, but for a change that
+// approves or rejects each step, and may skip individual items; nothing a kept item names happens before, but for a change that
 // only gives access back. Owns `ask`, `ask_step` and `ask_item`.
 import {
   type Actor,
@@ -18,6 +18,7 @@ import {
   type NewAsk,
   NotFoundError,
   OwnerRequiredError,
+  type SkippedItem,
   StepNotApprovableError,
 } from '@baymutt/api';
 import type * as D1Client from '@effect/sql-d1/D1Client';
@@ -135,6 +136,34 @@ const itemsOf = (step: NewStep, stepPosition: number): ReadonlyArray<NewItem> =>
 /** Whether a change step changes nothing but taking access away, which needs no approval. */
 const isGiveBackOnly = (step: NewStep) =>
   step.type === 'change' && step.read.length === 0 && step.end === 'keep';
+
+/** Every item on a read step, preserving its `item` position. */
+const askStepItems = (step: AskStep) => {
+  switch (step.type) {
+    case 'environments':
+    case 'secrets':
+      return step.items;
+    case 'access':
+      return step.read;
+    case 'change':
+      return [...step.read, ...step.giveBack];
+  }
+};
+
+/** Why `skipped` cannot be applied to `items`, or null when every entry names a distinct item. */
+const skippedError = (
+  items: ReadonlyArray<ItemRow>,
+  skipped: ReadonlyArray<SkippedItem>,
+): string | null => {
+  const validPositions = new Set(items.map(item => item.position));
+  const seen = new Set<number>();
+  for (const entry of skipped) {
+    if (!validPositions.has(entry.item)) return `This step has no item ${entry.item}.`;
+    if (seen.has(entry.item)) return `Item ${entry.item} is listed as skipped more than once.`;
+    seen.add(entry.item);
+  }
+  return null;
+};
 
 const answered = (step: AskStep) =>
   new LinkSpentError({
@@ -309,16 +338,25 @@ export const asks = ({
     return { loaded, step, row };
   });
 
-  /** Why a step cannot be approved now, or nothing when it can. */
-  const notApprovable = (step: AskStep) => {
-    if (step.waitsFor.length > 0) {
-      return new StepNotApprovableError({
-        message: `Step ${step.index} waits for step ${step.waitsFor.join(', ')}, which creates or restores an environment it names. Approve or reject that first.`,
-      });
-    }
+  /** Why a step (with `skippedSet` excluded) cannot be approved now, or nothing when it can. */
+  const notApprovable = (step: AskStep, skippedSet: ReadonlySet<number>) => {
     if (step.canOnlyReject) {
       return new StepNotApprovableError({
-        message: `Something step ${step.index} needs is gone: an environment whose step was rejected or that was removed, a secret that moved, or a key that ended or was revoked. It can only be rejected; the CLI login asks again.`,
+        message: `Something step ${step.index} needs is gone: an environment that was skipped, rejected or removed, a secret that moved, or a key that ended or was revoked. It can only be rejected; the CLI login asks again.`,
+      });
+    }
+    const keptItems = askStepItems(step).filter(item => !skippedSet.has(item.item));
+    const waitsFor = [...new Set(keptItems.flatMap(item => item.waitsFor))].toSorted(
+      (one, other) => one - other,
+    );
+    if (waitsFor.length > 0) {
+      return new StepNotApprovableError({
+        message: `Step ${step.index} waits for step ${waitsFor.join(', ')}, which creates or restores an environment it names. Approve or reject that first, or skip the waiting items.`,
+      });
+    }
+    if (keptItems.some(item => item.isUnavailable)) {
+      return new StepNotApprovableError({
+        message: `An item kept in step ${step.index} is unavailable: what it names is gone or moved. Skip it or reject the step.`,
       });
     }
     return null;
@@ -330,22 +368,25 @@ export const asks = ({
     id: string,
     index: number,
     answer: ApproveStepPayload,
+    skippedSet: ReadonlySet<number>,
   ) {
     const loaded = yield* visible(actor, id).pipe(Effect.orDie);
     const { ask } = loaded;
-    const items = loaded.items.filter(item => item.stepPosition === index);
+    const keptItems = loaded.items.filter(
+      item => item.stepPosition === index && !skippedSet.has(item.position),
+    );
     const step = ask.steps[index];
     if (step === undefined) return yield* Effect.die(`ask ${id} lost step ${index}`);
     if (step.status !== 'pending') return yield* answered(step);
-    const blocked = notApprovable(step);
+    const blocked = notApprovable(step, skippedSet);
     if (blocked !== null) return yield* blocked;
     if (answer.type === 'environments') {
-      const taken = yield* createTaken({ loaded, items });
+      const taken = yield* createTaken({ loaded, items: keptItems });
       if (taken !== null) return yield* taken;
     }
     if (answer.type === 'secrets' && step.type === 'secrets') {
       for (const value of answer.values) {
-        const item = step.items[value.item];
+        const item = step.items.find(entry => entry.item === value.item);
         if (item !== undefined && 'nextVersion' in item && item.nextVersion !== value.version) {
           return yield* yield* writes.conflict(item);
         }
@@ -771,11 +812,26 @@ export const asks = ({
     }) {
       const { loaded, step, row } = yield* ownersStep(actor, id, index, 'approves an ask’s step');
       if (step.status !== 'pending') return yield* answered(step);
-      const blocked = notApprovable(step);
-      if (blocked !== null) return yield* blocked;
       if (answer.type !== step.type) {
         return yield* new InvalidRequestError({
           message: `Step ${index} is a \`${step.type}\` step, and this approves a \`${answer.type}\` one. Read the ask again.`,
+        });
+      }
+      const stepItems = loaded.items.filter(item => item.stepPosition === index);
+      const skipped = answer.skipped ?? [];
+      const skippedValidationError = skippedError(stepItems, skipped);
+      if (skippedValidationError !== null) {
+        return yield* new InvalidRequestError({ message: skippedValidationError });
+      }
+      const skippedSet = new Set(skipped.map(entry => entry.item));
+      const blocked = notApprovable(step, skippedSet);
+      if (blocked !== null) return yield* blocked;
+      const keptItems = stepItems.filter(item => !skippedSet.has(item.position));
+      const hasRemainingEffect =
+        keptItems.length > 0 || (answer.type === 'change' && answer.expiresAt !== undefined);
+      if (!hasRemainingEffect) {
+        return yield* new InvalidRequestError({
+          message: 'Nothing is left to approve; reject the step instead.',
         });
       }
       const now = yield* Clock.currentTimeMillis;
@@ -788,7 +844,7 @@ export const asks = ({
           loaded,
           step,
           row,
-          items: loaded.items.filter(item => item.stepPosition === index),
+          items: keptItems,
           actor: by,
           accountId: actor.accountId,
           now,
@@ -796,8 +852,14 @@ export const asks = ({
         },
         answer,
       );
+      const skippedWithoutNote = skipped
+        .filter(entry => entry.note === undefined)
+        .map(entry => entry.item);
+      const skippedWithNote = skipped.flatMap(entry =>
+        entry.note === undefined ? [] : [{ item: entry.item, note: entry.note }],
+      );
       // One batch. The first statement decides it, before anything is written: the step is still
-      // pending and everything it names is as approving it needs. The rest is conditioned on that.
+      // pending and every kept item is as approving it needs. The rest is conditioned on that.
       const [approved] = yield* sql
         .batch([
           sql`UPDATE ask_step
@@ -806,8 +868,22 @@ export const asks = ({
               WHERE ask_id = ${id} AND position = ${index} AND ${isStepPending(id, index, now)}
                 AND ${precondition}
               RETURNING position`,
-          sql`UPDATE ask_item SET proposed_value = NULL, sealed_hint = NULL
+          sql`UPDATE ask_item SET proposed_value = NULL, sealed_hint = NULL, status = 'approved'
               WHERE ask_id = ${id} AND step_position = ${index} AND ${took}`,
+          ...(skippedWithoutNote.length > 0
+            ? [
+                sql`UPDATE ask_item SET status = 'skipped'
+                    WHERE ask_id = ${id} AND step_position = ${index}
+                      AND position IN (SELECT value FROM json_each(${JSON.stringify(skippedWithoutNote)}))
+                      AND ${took}`,
+              ]
+            : []),
+          ...skippedWithNote.map(
+            ({ item, note }) =>
+              sql`UPDATE ask_item SET status = 'skipped', note = ${note}
+                  WHERE ask_id = ${id} AND step_position = ${index} AND position = ${item}
+                    AND ${took}`,
+          ),
           ...effects,
           yield* audit.entry(
             { orgId: loaded.ask.org.id, actor: by, action: 'step.approve', detail },
@@ -815,7 +891,9 @@ export const asks = ({
           ),
         ])
         .pipe(Effect.orDie);
-      if ((approved ?? []).length === 0) return yield* failure(actor, id, index, answer);
+      if ((approved ?? []).length === 0) {
+        return yield* failure(actor, id, index, answer, skippedSet);
+      }
       return (yield* visible(actor, id).pipe(Effect.orDie)).ask;
     }),
 
@@ -824,16 +902,24 @@ export const asks = ({
       id,
       index,
       note,
+      skipped,
     }: {
       readonly actor: ActorIdentity;
       readonly id: string;
       readonly index: number;
       readonly note: string | null;
+      readonly skipped: ReadonlyArray<SkippedItem>;
     }) {
       const { loaded, step, row } = yield* ownersStep(actor, id, index, 'rejects an ask’s step');
       if (step.status !== 'pending') return yield* answered(step);
+      const stepItems = loaded.items.filter(item => item.stepPosition === index);
+      const skippedValidationError = skippedError(stepItems, skipped);
+      if (skippedValidationError !== null) {
+        return yield* new InvalidRequestError({ message: skippedValidationError });
+      }
       const now = yield* Clock.currentTimeMillis;
       const answerId = crypto.randomUUID();
+      const took = hasAnswered(id, answerId);
       const [rejected] = yield* sql
         .batch([
           sql`UPDATE ask_step
@@ -841,6 +927,12 @@ export const asks = ({
               WHERE ask_id = ${id} AND position = ${index} AND ${isStepPending(id, index, now)}
               RETURNING position`,
           ...closingStatements(id, answerId, now),
+          ...skipped.map(
+            entry =>
+              sql`UPDATE ask_item SET status = 'skipped', note = ${entry.note ?? null}
+                  WHERE ask_id = ${id} AND step_position = ${index} AND position = ${entry.item}
+                    AND ${took}`,
+          ),
           yield* audit.entry(
             {
               orgId: loaded.ask.org.id,
@@ -848,7 +940,7 @@ export const asks = ({
               action: 'step.reject',
               detail: stepWords(row),
             },
-            hasAnswered(id, answerId),
+            took,
           ),
         ])
         .pipe(Effect.orDie);

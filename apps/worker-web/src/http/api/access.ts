@@ -158,6 +158,7 @@ const AsksHandlers = HttpApiBuilder.group(
           actor: yield* CurrentActor,
           ...params,
           note: payload.note ?? null,
+          skipped: payload.skipped ?? [],
         });
       }),
       cancel: Effect.fn(function* ({ params }) {

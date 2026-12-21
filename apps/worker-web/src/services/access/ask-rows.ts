@@ -81,6 +81,8 @@ const ItemRowSchema = Schema.Struct({
   sealedHint: Schema.NullOr(Schema.String),
   version: Schema.NullOr(Schema.Finite),
   proposedValue: Schema.NullOr(Schema.String),
+  itemStatus: Schema.NullOr(Schema.Literals(['approved', 'skipped'])),
+  itemNote: Schema.NullOr(Schema.String),
   /** The environment as it is now, when the ask's org has one with this id. */
   hasEnvironment: Schema.Finite,
   environmentName: Schema.NullOr(Schema.String),
@@ -205,6 +207,7 @@ export const askRows = (sql: D1Client.D1Client) => {
             i.environment_name AS item_environment_name,
             i.environment_sealed_name AS item_environment_sealed_name, i.secret_name,
             i.secret_sealed_name AS item_secret_sealed_name, i.sealed_hint, i.version, i.proposed_value,
+            i.status AS item_status, i.note AS item_note,
             e.id IS NOT NULL AS has_environment, e.name AS environment_name,
             e.sealed_name AS environment_sealed_name, e.deleted_at IS NOT NULL AS is_environment_deleted,
             e.key_version, sc.name IS NOT NULL AS has_secret, sc.sealed_name AS secret_sealed_name,
@@ -279,57 +282,82 @@ export const askRows = (sql: D1Client.D1Client) => {
       };
     };
 
-    /** Earlier steps that create or restore `environmentId`, and so make it live. */
-    const bringersOf = (environmentId: string, before: number) =>
-      itemRows
-        .filter(
-          item =>
-            item.stepPosition < before &&
-            item.environmentId === environmentId &&
-            // A secret's restore names an environment too, and brings none back.
-            item.secretName === null &&
-            (item.op === 'create' || item.op === 'restore'),
-        )
-        .map(item => item.stepPosition);
+    const itemBlockers = (step: StepRow, item: ItemRow) => {
+      if (statusOf(step) !== 'pending') return { waitsFor: [], isUnavailable: false };
+      const need = NEEDS[step.type][item.op] ?? 'none';
+      if (need === 'none') return { waitsFor: [], isUnavailable: false };
+      const state = environmentState(item);
+      if (need === 'binned') return { waitsFor: [], isUnavailable: state !== 'binned' };
+      if (need === 'present') return { waitsFor: [], isUnavailable: state === 'gone' };
+      if (state === 'live') {
+        return { waitsFor: [], isUnavailable: step.type === 'secrets' && !isSecretReady(item) };
+      }
+      const pending = [
+        ...new Set(
+          itemRows
+            .filter(
+              bringer =>
+                bringer.stepPosition < step.position &&
+                bringer.environmentId === item.environmentId &&
+                bringer.secretName === null &&
+                statuses.get(bringer.stepPosition) === 'pending' &&
+                (bringer.op === 'create' ||
+                  (bringer.op === 'restore' && environmentState(bringer) === 'binned')),
+            )
+            .map(bringer => bringer.stepPosition),
+        ),
+      ].toSorted((one, other) => one - other);
+      return pending.length > 0
+        ? { waitsFor: pending, isUnavailable: false }
+        : { waitsFor: [], isUnavailable: true };
+    };
 
-    const blockers = (step: StepRow) => {
+    const blockers = (
+      step: StepRow,
+      own: ReadonlyArray<ItemRow>,
+      itemStates: ReadonlyMap<
+        number,
+        { readonly waitsFor: ReadonlyArray<number>; readonly isUnavailable: boolean }
+      >,
+    ) => {
       if (statusOf(step) !== 'pending') return { waitsFor: [], canOnlyReject: false };
-      const waitsFor = new Set<number>();
       const isKeyGone =
         step.keyId !== null &&
         (step.isKeyRevoked === 1 ||
           (step.type === 'change' && step.keyExpiresAt !== null && step.keyExpiresAt <= now));
-      const isMissing = itemRows
-        .filter(item => item.stepPosition === step.position)
-        .some(item => {
-          const need = NEEDS[step.type][item.op] ?? 'none';
-          const state = environmentState(item);
-          if (need === 'none') return false;
-          if (need === 'binned') return state !== 'binned';
-          if (need === 'present') return state === 'gone';
-          if (state === 'live') return step.type === 'secrets' && !isSecretReady(item);
-          const pending = bringersOf(item.environmentId, step.position).filter(
-            position => statuses.get(position) === 'pending',
-          );
-          for (const position of pending) waitsFor.add(position);
-          return pending.length === 0;
-        });
+      const states = own.map(
+        item => itemStates.get(item.position) ?? { waitsFor: [], isUnavailable: false },
+      );
+      const waitsFor = [
+        ...new Set(states.filter(state => !state.isUnavailable).flatMap(state => state.waitsFor)),
+      ].toSorted((one, other) => one - other);
+      const areAllUnavailable =
+        own.length > 0 &&
+        states.every(state => state.isUnavailable) &&
+        (step.type !== 'change' || step.keyEnd === 'keep');
       return {
-        waitsFor: [...waitsFor].toSorted((one, other) => one - other),
-        canOnlyReject: isKeyGone || isMissing,
+        waitsFor,
+        canOnlyReject: isKeyGone || areAllUnavailable,
       };
     };
 
     const toStep = (step: StepRow): AskStep => {
       const status = statusOf(step);
       const own = itemRows.filter(item => item.stepPosition === step.position);
+      const itemStates = new Map(own.map(item => [item.position, itemBlockers(step, item)]));
+      const itemMeta = (item: ItemRow) => ({
+        item: item.position,
+        isSkipped: item.itemStatus === 'skipped',
+        note: isOwner || isMaker ? item.itemNote : null,
+        ...(itemStates.get(item.position) ?? { waitsFor: [], isUnavailable: false }),
+      });
       const common = {
         index: step.position,
         reason: step.reason,
         status,
         note: isOwner || isMaker ? step.note : null,
         resolvedAt: step.status === 'pending' && hasExpired ? expiresAt : step.resolvedAt,
-        ...blockers(step),
+        ...blockers(step, own, itemStates),
       };
       const keyOf = () => {
         // The table holds a key for an `access` or `change` step, and the key's row with it.
@@ -351,7 +379,9 @@ export const askRows = (sql: D1Client.D1Client) => {
         return step.lifetime;
       };
       const ofOp = (op: ItemRow['op']) =>
-        own.filter(item => item.op === op).map(item => environmentOf(item));
+        own
+          .filter(item => item.op === op)
+          .map(item => ({ ...environmentOf(item), ...itemMeta(item) }));
       switch (step.type) {
         case 'environments':
           return {
@@ -359,7 +389,7 @@ export const askRows = (sql: D1Client.D1Client) => {
             ...common,
             items: own.flatMap(item =>
               item.op === 'create' || item.op === 'delete' || item.op === 'restore'
-                ? [{ op: item.op, ...environmentOf(item) }]
+                ? [{ op: item.op, ...environmentOf(item), ...itemMeta(item) }]
                 : [],
             ),
           };
@@ -385,11 +415,25 @@ export const askRows = (sql: D1Client.D1Client) => {
             giveBack: ofOp('give-back'),
           };
         case 'secrets':
-          return { type: 'secrets', ...common, items: own.map(secretItem(status)) };
+          return {
+            type: 'secrets',
+            ...common,
+            items: own.map(item => secretItem(status, item, itemMeta(item))),
+          };
       }
     };
 
-    const secretItem = (status: StepStatus) => (item: ItemRow) => {
+    const secretItem = (
+      status: StepStatus,
+      item: ItemRow,
+      meta: {
+        readonly item: number;
+        readonly isSkipped: boolean;
+        readonly note: string | null;
+        readonly waitsFor: ReadonlyArray<number>;
+        readonly isUnavailable: boolean;
+      },
+    ) => {
       if (item.secretName === null) {
         throw new Error(`ask ${item.askId} item ${item.position} names no secret`);
       }
@@ -412,6 +456,7 @@ export const askRows = (sql: D1Client.D1Client) => {
             op: item.op,
             ...slot,
             ...next,
+            ...meta,
             value: isOwner && status === 'pending' ? item.proposedValue : null,
           };
         case 'paste':
@@ -419,18 +464,19 @@ export const askRows = (sql: D1Client.D1Client) => {
             op: item.op,
             ...slot,
             ...next,
+            ...meta,
             sealedHint: isOwner && status === 'pending' ? item.sealedHint : null,
           };
         case 'generate':
-          return { op: item.op, ...slot, ...next };
+          return { op: item.op, ...slot, ...next, ...meta };
         case 'delete':
         case 'restore':
-          return { op: item.op, ...slot };
+          return { op: item.op, ...slot, ...meta };
         case 'rollback':
           if (item.version === null) {
             throw new Error(`ask ${item.askId} item ${item.position} rolls back to no version`);
           }
-          return { op: item.op, ...slot, version: item.version };
+          return { op: item.op, ...slot, ...meta, version: item.version };
         default:
           throw new Error(`ask ${item.askId}: a secrets step holds a ${item.op} item`);
       }

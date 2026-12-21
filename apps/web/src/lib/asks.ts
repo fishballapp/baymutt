@@ -5,9 +5,24 @@ import type { AskStep, StepStatus } from '@baymutt/api';
 
 type EnvironmentOp = Extract<AskStep, { type: 'environments' }>['items'][number]['op'];
 
-/** The one op every item of an environments step has, or null when they differ. */
-const soleOp = (step: Extract<AskStep, { type: 'environments' }>): EnvironmentOp | null => {
-  const ops = new Set(step.items.map(({ op }) => op));
+/** Every skippable item of a step (never `holds` on a `change` step). */
+export const stepItems = (
+  step: AskStep,
+): ReadonlyArray<{
+  readonly item: number;
+  readonly isSkipped: boolean;
+  readonly note: string | null;
+  readonly waitsFor: ReadonlyArray<number>;
+  readonly isUnavailable: boolean;
+}> => {
+  if (step.type === 'access') return step.read;
+  if (step.type === 'change') return [...step.read, ...step.giveBack];
+  return step.items;
+};
+
+/** The one op every item in `items` has, or null when empty or mixed. */
+const soleOpOf = (items: ReadonlyArray<{ readonly op: EnvironmentOp }>): EnvironmentOp | null => {
+  const ops = new Set(items.map(({ op }) => op));
   const [op] = ops;
   return ops.size === 1 && op !== undefined ? op : null;
 };
@@ -19,6 +34,7 @@ const ENVIRONMENT_OPS = {
     titleMany: (count: number) => `Create ${count} environments`,
     buttonOne: () => 'Create environment',
     buttonMany: (count: number) => `Create ${count} environments`,
+    buttonPartial: (kept: number, total: number) => `Create ${kept} of ${total} environments`,
     done: 'Created',
     working: 'Creating…',
   },
@@ -27,6 +43,7 @@ const ENVIRONMENT_OPS = {
     titleMany: (count: number) => `Delete ${count} environments`,
     buttonOne: () => 'Delete environment',
     buttonMany: (count: number) => `Delete ${count} environments`,
+    buttonPartial: (kept: number, total: number) => `Delete ${kept} of ${total} environments`,
     done: 'Deleted',
     working: 'Deleting…',
   },
@@ -35,6 +52,7 @@ const ENVIRONMENT_OPS = {
     titleMany: (count: number) => `Restore ${count} environments`,
     buttonOne: () => 'Restore environment',
     buttonMany: (count: number) => `Restore ${count} environments`,
+    buttonPartial: (kept: number, total: number) => `Restore ${kept} of ${total} environments`,
     done: 'Restored',
     working: 'Restoring…',
   },
@@ -43,6 +61,61 @@ const ENVIRONMENT_OPS = {
 /** The items of a secrets step that carry a value sealed here on approval. */
 export const isValueItem = (item: { readonly op: string }): boolean =>
   item.op === 'set' || item.op === 'paste' || item.op === 'generate';
+
+/** How many items of a decided step were skipped. */
+export const skippedCount = (step: AskStep): number =>
+  stepItems(step).filter(({ isSkipped }) => isSkipped).length;
+
+/** Union of user-skipped items and items the store marks unavailable on a pending step. */
+export const effectiveSkipped = (
+  step: AskStep,
+  userSkipped: ReadonlySet<number>,
+): ReadonlySet<number> => {
+  const skipped = new Set<number>();
+  for (const { item, isUnavailable } of stepItems(step)) {
+    if (isUnavailable || userSkipped.has(item)) skipped.add(item);
+  }
+  return skipped;
+};
+
+/** Sorted unique earlier steps that any kept item still waits for. */
+export const effectiveWaits = (
+  step: AskStep,
+  skippedItems: ReadonlySet<number>,
+): ReadonlyArray<number> => {
+  const waits = new Set<number>();
+  for (const { item, isUnavailable, waitsFor } of stepItems(step)) {
+    if (isUnavailable || skippedItems.has(item)) continue;
+    for (const stepIndex of waitsFor) waits.add(stepIndex);
+  }
+  return [...waits].toSorted((a, b) => a - b);
+};
+
+/** Whether skipping leaves nothing left to approve on this step. */
+export const isAllSkipped = (
+  step: AskStep,
+  skippedItems: ReadonlySet<number>,
+  end: string | null,
+): boolean => {
+  const keptCount = stepItems(step).filter(
+    ({ item, isUnavailable }) => !isUnavailable && !skippedItems.has(item),
+  ).length;
+  if (step.type === 'change') return keptCount === 0 && end === 'as-it-is';
+  return keptCount === 0;
+};
+
+/** Whether per-line skip controls can leave a valid partial approval on this pending step. */
+export const canSkipStepItems = (
+  step: AskStep,
+  { isBlocked, end }: { readonly isBlocked: boolean; readonly end: string | null },
+): boolean => {
+  if (isBlocked || step.status !== 'pending') return false;
+  const availableCount = stepItems(step).filter(({ isUnavailable }) => !isUnavailable).length;
+  if (step.type === 'change') {
+    return availableCount > 1 || (availableCount === 1 && end !== 'as-it-is');
+  }
+  return availableCount > 1;
+};
 
 /**
  * What a step does, in a few words: its heading, its line in the outline and on the Asks list.
@@ -53,7 +126,7 @@ export const stepTitle = (step: AskStep): string => {
   if (step.type === 'change') return `Change key: ${step.key.name}`;
   const count = step.items.length;
   if (step.type === 'environments') {
-    const op = soleOp(step);
+    const op = soleOpOf(step.items);
     if (op === null) return `Change ${count} environments`;
     return count === 1 ? ENVIRONMENT_OPS[op].titleOne() : ENVIRONMENT_OPS[op].titleMany(count);
   }
@@ -65,6 +138,7 @@ export const stepTitle = (step: AskStep): string => {
 /** The step's primary button, and what it says while it runs. */
 export const approveLabel = (
   step: AskStep,
+  skippedItems: ReadonlySet<number> = new Set(),
 ): { readonly label: string; readonly working: string; readonly isDanger: boolean } => {
   if (step.type === 'access') {
     return { label: 'Approve key', working: 'Approving…', isDanger: false };
@@ -73,27 +147,58 @@ export const approveLabel = (
     return { label: 'Approve change', working: 'Approving…', isDanger: false };
   }
   if (step.type === 'secrets') {
+    const total = step.items.length;
+    const kept =
+      skippedItems.size === 0
+        ? step.items
+        : step.items.filter(({ item }) => !skippedItems.has(item));
+    const working = kept.some(isValueItem) ? 'Sealing…' : 'Approving…';
+    if (kept.length === total || kept.length === 0) {
+      return {
+        label: total === 1 ? 'Approve secret change' : `Approve ${total} secret changes`,
+        working: step.items.some(isValueItem) ? 'Sealing…' : 'Approving…',
+        isDanger: false,
+      };
+    }
     return {
-      label:
-        step.items.length === 1
-          ? 'Approve secret change'
-          : `Approve ${step.items.length} secret changes`,
-      working: step.items.some(isValueItem) ? 'Sealing…' : 'Approving…',
+      label: `Approve ${kept.length} of ${total} secret changes`,
+      working,
       isDanger: false,
     };
   }
-  const op = soleOp(step);
-  const isDanger = step.items.some(({ op: each }) => each === 'delete');
-  if (op === null) {
+  const total = step.items.length;
+  const kept =
+    skippedItems.size === 0 ? step.items : step.items.filter(({ item }) => !skippedItems.has(item));
+  const stepOp = soleOpOf(step.items);
+  const keptOp = soleOpOf(kept);
+  const isDanger = kept.some(({ op: each }) => each === 'delete');
+  if (kept.length === total || kept.length === 0) {
+    const fallbackDanger =
+      kept.length === 0 ? step.items.some(({ op: each }) => each === 'delete') : isDanger;
+    if (stepOp === null) {
+      return {
+        label: `Approve ${total} environment changes`,
+        working: 'Approving…',
+        isDanger: fallbackDanger,
+      };
+    }
+    const { buttonOne, buttonMany, working } = ENVIRONMENT_OPS[stepOp];
     return {
-      label: `Approve ${step.items.length} environment changes`,
-      working: 'Approving…',
+      label: total === 1 ? buttonOne() : buttonMany(total),
+      working,
+      isDanger: fallbackDanger,
+    };
+  }
+  if (stepOp === null) {
+    return {
+      label: `Approve ${kept.length} of ${total} environment changes`,
+      working: keptOp === null ? 'Approving…' : ENVIRONMENT_OPS[keptOp].working,
       isDanger,
     };
   }
-  const { buttonOne, buttonMany, working } = ENVIRONMENT_OPS[op];
+  const { buttonPartial, working } = ENVIRONMENT_OPS[stepOp];
   return {
-    label: step.items.length === 1 ? buttonOne() : buttonMany(step.items.length),
+    label: buttonPartial(kept.length, total),
     working,
     isDanger,
   };
@@ -105,7 +210,7 @@ export const statusWord = (step: AskStep): string | null => {
     pending: null,
     approved: (() => {
       if (step.type !== 'environments') return 'Approved';
-      const op = soleOp(step);
+      const op = soleOpOf(step.items);
       return op === null ? 'Approved' : ENVIRONMENT_OPS[op].done;
     })(),
     applied: 'Applied',
@@ -114,6 +219,16 @@ export const statusWord = (step: AskStep): string | null => {
     cancelled: 'Withdrawn',
   };
   return word[step.status];
+};
+
+/** How a decided step reads in an outline: its status word, plus any skipped count on approval. */
+export const decidedWord = (step: AskStep): string | null => {
+  const word = statusWord(step);
+  if (word === null) return null;
+  const lower = word.toLowerCase();
+  if (step.status !== 'approved') return lower;
+  const skipped = skippedCount(step);
+  return skipped > 0 ? `${lower} · ${skipped} skipped` : lower;
 };
 
 /** "step 2", "steps 2 and 3", "steps 2, 3 and 4": steps by their place, counted from 1. */

@@ -1,8 +1,8 @@
 // Asks: how a CLI login asks the owner for anything. `baymutt ask` sends one ask: a reason and
-// ordered steps, all in one org. The owner decides each step whole, on one page, and may leave a
-// note for the agent. A step that needs an environment an earlier step makes waits for that one.
-// Nothing an ask names happens before its step is approved, but for a step that only gives access
-// back.
+// ordered steps, all in one org. The owner decides each step on one page, may skip individual
+// items of a step, and may leave a note for the agent on the step or on any skipped item. A step
+// that needs an environment an earlier step makes waits for that one. Nothing an ask names happens
+// before its step is approved, but for a step that only gives access back.
 
 import { coded, ErrorMessageSchema } from '@internal/effect-api';
 import * as HttpApiEndpoint from 'effect/http-api/HttpApiEndpoint';
@@ -222,6 +222,26 @@ const askEnvironment = {
   environmentSealedName: Schema.NullOr(SealedNameSchema),
 };
 
+/** Per-item state on a step: its place, whether it was skipped with a sealed reason, and what holds it. */
+const askItem = {
+  /** The item's place in the step, from 0. */
+  item: Schema.Int,
+  /** True once the owner skipped this item. */
+  isSkipped: Schema.Boolean,
+  /** The owner's reason for skipping this item, sealed to the CLI login that asked. */
+  note: Schema.NullOr(SealedNoteSchema),
+  /**
+   * While the step is pending: earlier pending steps that create or restore the environment this
+   * item needs. Empty once decided or when nothing holds this item back.
+   */
+  waitsFor: Schema.Array(Schema.Int),
+  /**
+   * While the step is pending: what this item needs is gone (an environment whose step was
+   * rejected or skipped, or a secret or version that moved), so this item can only be skipped.
+   */
+  isUnavailable: Schema.Boolean,
+};
+
 const step = {
   /** Its place in the ask, from 0. */
   index: Schema.Int,
@@ -267,7 +287,11 @@ export const EnvironmentsStepSchema = Schema.Struct({
   type: Schema.Literal('environments'),
   ...step,
   items: Schema.Array(
-    Schema.Struct({ op: Schema.Literals(['create', 'delete', 'restore']), ...askEnvironment }),
+    Schema.Struct({
+      op: Schema.Literals(['create', 'delete', 'restore']),
+      ...askEnvironment,
+      ...askItem,
+    }),
   ),
 }).annotate({ identifier: 'EnvironmentsStep' });
 
@@ -286,7 +310,7 @@ export const AccessStepSchema = Schema.Struct({
   }),
   command: Schema.NullOr(CommandSchema),
   end: KeyEndSchema,
-  read: Schema.Array(Schema.Struct(askEnvironment)),
+  read: Schema.Array(Schema.Struct({ ...askEnvironment, ...askItem })),
 }).annotate({ identifier: 'AccessStep' });
 
 export const ChangeStepSchema = Schema.Struct({
@@ -306,8 +330,8 @@ export const ChangeStepSchema = Schema.Struct({
   /** What the key holds now. */
   holds: Schema.Array(CredentialGrantSchema),
   end: NewKeyEndSchema,
-  read: Schema.Array(Schema.Struct(askEnvironment)),
-  giveBack: Schema.Array(Schema.Struct(askEnvironment)),
+  read: Schema.Array(Schema.Struct({ ...askEnvironment, ...askItem })),
+  giveBack: Schema.Array(Schema.Struct({ ...askEnvironment, ...askItem })),
 }).annotate({ identifier: 'ChangeStep' });
 
 export const SecretsStepSchema = Schema.Struct({
@@ -319,6 +343,7 @@ export const SecretsStepSchema = Schema.Struct({
         op: Schema.Literal('set'),
         ...slot,
         ...nextSlot,
+        ...askItem,
         /** For the owner, while the step is pending; null otherwise. */
         value: Schema.NullOr(ProposedValueSchema),
       }),
@@ -326,12 +351,18 @@ export const SecretsStepSchema = Schema.Struct({
         op: Schema.Literal('paste'),
         ...slot,
         ...nextSlot,
+        ...askItem,
         /** For the owner, while the step is pending; null otherwise, and when there is none. */
         sealedHint: Schema.NullOr(SealedHintSchema),
       }),
-      Schema.Struct({ op: Schema.Literal('generate'), ...slot, ...nextSlot }),
-      Schema.Struct({ op: Schema.Literals(['delete', 'restore']), ...slot }),
-      Schema.Struct({ op: Schema.Literal('rollback'), ...slot, version: VersionSchema }),
+      Schema.Struct({ op: Schema.Literal('generate'), ...slot, ...nextSlot, ...askItem }),
+      Schema.Struct({ op: Schema.Literals(['delete', 'restore']), ...slot, ...askItem }),
+      Schema.Struct({
+        op: Schema.Literal('rollback'),
+        ...slot,
+        ...askItem,
+        version: VersionSchema,
+      }),
     ]),
   ),
 }).annotate({ identifier: 'SecretsStep' });
@@ -361,9 +392,22 @@ export type Ask = typeof AskSchema.Type;
 
 // ── The owner's answer to one step ──────────────────────────────────────────────────────────────
 
+export const SkippedItemSchema = Schema.Struct({
+  /** The item's place in the step (`item`), from 0. */
+  item: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  /** Why the owner skipped this item, sealed to the CLI login that asked. */
+  note: Schema.optionalKey(SealedNoteSchema),
+}).annotate({ identifier: 'SkippedItem' });
+export type SkippedItem = typeof SkippedItemSchema.Type;
+
 const answer = {
   /** What the owner tells the agent, sealed to the CLI login that asked. */
   note: Schema.optionalKey(SealedNoteSchema),
+  /** Items the owner left out of this step, each with an optional sealed reason. */
+  skipped: Schema.optionalKey(
+    // A `change` step may hold up to `MAX_STEP_ITEMS` reads plus `MAX_STEP_ITEMS` give-backs.
+    Schema.Array(SkippedItemSchema).check(Schema.isMaxLength(MAX_STEP_ITEMS * 2)),
+  ),
 };
 
 /** The owner's proof of an environment's key, and the key wrapped to the reader. */
@@ -504,7 +548,7 @@ export class AsksGroup extends HttpApiGroup.make('asks')
       OpenApi.annotations({
         summary: 'Approve a step',
         description:
-          'Owner only. Everything the step names happens in one write, exactly as asked; for a key, the owner changes only when it ends. `LinkSpentError` when it was already answered, withdrawn or has expired; `StepNotApprovableError` while a step it waits for is undecided, or when what it names is gone; `VersionConflictError` when a secret was written since the page read it.',
+          'Owner only. Every kept item happens in one write; items listed in `skipped` are left out, each with an optional sealed reason, and at least one change must remain. For a key, the owner may also change when it ends. `LinkSpentError` when it was already answered, withdrawn or has expired; `StepNotApprovableError` while a kept item’s earlier step is undecided, or when what a kept item names is gone; `VersionConflictError` when a kept secret was written since the page read it.',
       }),
     ),
     HttpApiEndpoint.post('rejectStep', '/asks/:id/steps/:index/reject', {
@@ -516,7 +560,7 @@ export class AsksGroup extends HttpApiGroup.make('asks')
       OpenApi.annotations({
         summary: 'Reject a step',
         description:
-          'Owner only. Nothing the step names happens; a key it would have made is revoked.',
+          'Owner only. Nothing the step names happens; a key it would have made is revoked. Any `skipped` entries preserve per-item reasons the owner wrote before rejecting.',
       }),
     ),
     HttpApiEndpoint.delete('cancel', '/asks/:id', {

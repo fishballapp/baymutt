@@ -1,17 +1,59 @@
 import type { AskStep } from '@baymutt/api';
 import { describe, expect, it } from 'vitest';
-import { approveLabel, type Blocked, nextFocus } from './asks.ts';
+import {
+  approveLabel,
+  type Blocked,
+  canSkipStepItems,
+  decidedWord,
+  effectiveWaits,
+  isAllSkipped,
+  nextFocus,
+  statusWord,
+} from './asks.ts';
 
-const environments = (ops: ReadonlyArray<'create' | 'delete' | 'restore'>) =>
+const environments = (
+  ops: ReadonlyArray<'create' | 'delete' | 'restore'>,
+  {
+    status = 'pending',
+    skipped = [],
+  }: { readonly status?: AskStep['status']; readonly skipped?: ReadonlyArray<number> } = {},
+) =>
   ({
     type: 'environments',
-    items: ops.map((op, at) => ({ op, environmentId: `e${at}` })),
+    status,
+    items: ops.map((op, at) => ({
+      op,
+      item: at,
+      environmentId: `e${at}`,
+      isSkipped: skipped.includes(at),
+      note: null,
+      waitsFor: [],
+      isUnavailable: false,
+    })),
   }) as never as AskStep;
 
-const secrets = (environmentIds: ReadonlyArray<string>) =>
+const secrets = (
+  items: ReadonlyArray<{
+    readonly op?: 'set' | 'paste' | 'generate' | 'delete' | 'restore' | 'rollback';
+    readonly environmentId: string;
+    readonly isSkipped?: boolean;
+    readonly isUnavailable?: boolean;
+    readonly waitsFor?: ReadonlyArray<number>;
+  }>,
+  status: AskStep['status'] = 'pending',
+) =>
   ({
     type: 'secrets',
-    items: environmentIds.map(environmentId => ({ op: 'generate', environmentId })),
+    status,
+    items: items.map((entry, at) => ({
+      op: entry.op ?? 'generate',
+      item: at,
+      environmentId: entry.environmentId,
+      isSkipped: entry.isSkipped ?? false,
+      note: null,
+      waitsFor: entry.waitsFor ?? [],
+      isUnavailable: entry.isUnavailable ?? false,
+    })),
   }) as never as AskStep;
 
 describe('approveLabel', () => {
@@ -30,21 +72,135 @@ describe('approveLabel', () => {
       working: 'Approving…',
       isDanger: true,
     });
-    expect(approveLabel(secrets(['a', 'b']))).toEqual({
+    expect(approveLabel(secrets([{ environmentId: 'a' }, { environmentId: 'b' }]))).toEqual({
+      label: 'Approve 2 secret changes',
+      working: 'Sealing…',
+      isDanger: false,
+    });
+    expect(approveLabel(secrets([{ op: 'delete', environmentId: 'a' }]))).toEqual({
+      label: 'Approve secret change',
+      working: 'Approving…',
+      isDanger: false,
+    });
+  });
+
+  it('recomputes kept count, working verb, danger, and falls back when every item is skipped', () => {
+    expect(approveLabel(environments(['create', 'create']), new Set([1]))).toEqual({
+      label: 'Create 1 of 2 environments',
+      working: 'Creating…',
+      isDanger: false,
+    });
+    expect(approveLabel(environments(['create', 'delete']), new Set([1]))).toEqual({
+      label: 'Approve 1 of 2 environment changes',
+      working: 'Creating…',
+      isDanger: false,
+    });
+    expect(approveLabel(environments(['create', 'delete']), new Set([0]))).toEqual({
+      label: 'Approve 1 of 2 environment changes',
+      working: 'Deleting…',
+      isDanger: true,
+    });
+    expect(approveLabel(environments(['create', 'create']), new Set([0, 1]))).toEqual({
+      label: 'Create 2 environments',
+      working: 'Creating…',
+      isDanger: false,
+    });
+    expect(approveLabel(environments(['create', 'restore', 'delete']), new Set([2]))).toEqual({
+      label: 'Approve 2 of 3 environment changes',
+      working: 'Approving…',
+      isDanger: false,
+    });
+    expect(
+      approveLabel(
+        secrets([
+          { op: 'paste', environmentId: 'a' },
+          { op: 'delete', environmentId: 'a' },
+        ]),
+        new Set([0]),
+      ),
+    ).toEqual({
+      label: 'Approve 1 of 2 secret changes',
+      working: 'Approving…',
+      isDanger: false,
+    });
+    expect(
+      approveLabel(
+        secrets([
+          { op: 'paste', environmentId: 'a' },
+          { op: 'generate', environmentId: 'a' },
+        ]),
+        new Set([0, 1]),
+      ),
+    ).toEqual({
       label: 'Approve 2 secret changes',
       working: 'Sealing…',
       isDanger: false,
     });
     expect(
-      approveLabel({
-        type: 'secrets',
-        items: [{ op: 'delete', environmentId: 'a' }],
-      } as never as AskStep),
+      approveLabel(
+        secrets([
+          { op: 'paste', environmentId: 'a' },
+          { op: 'generate', environmentId: 'a' },
+        ]),
+        new Set([0]),
+      ),
     ).toEqual({
-      label: 'Approve secret change',
-      working: 'Approving…',
+      label: 'Approve 1 of 2 secret changes',
+      working: 'Sealing…',
       isDanger: false,
     });
+  });
+});
+
+describe('statusWord and decidedWord', () => {
+  it('keeps mixed environment steps as Approved and appends skipped count in outlines', () => {
+    const partialMixed = environments(['create', 'delete'], { status: 'approved', skipped: [1] });
+    expect(statusWord(partialMixed)).toBe('Approved');
+    expect(decidedWord(partialMixed)).toBe('approved · 1 skipped');
+
+    const partialCreate = environments(['create', 'create'], { status: 'approved', skipped: [1] });
+    expect(statusWord(partialCreate)).toBe('Created');
+    expect(decidedWord(partialCreate)).toBe('created · 1 skipped');
+
+    const fullCreate = environments(['create', 'create'], { status: 'approved' });
+    expect(decidedWord(fullCreate)).toBe('created');
+
+    const partialSecrets = secrets(
+      [
+        { environmentId: 'a', isSkipped: false },
+        { environmentId: 'a', isSkipped: true },
+        { environmentId: 'b', isSkipped: true },
+      ],
+      'approved',
+    );
+    expect(decidedWord(partialSecrets)).toBe('approved · 2 skipped');
+
+    const rejected = environments(['create', 'delete'], { status: 'rejected', skipped: [1] });
+    expect(decidedWord(rejected)).toBe('rejected');
+  });
+});
+
+describe('partial-skip helpers', () => {
+  it('unblocks waits when waiting items are skipped', () => {
+    const step = secrets([
+      { environmentId: 'a', waitsFor: [0] },
+      { environmentId: 'b', waitsFor: [] },
+    ]);
+    expect(effectiveWaits(step, new Set())).toEqual([0]);
+    expect(effectiveWaits(step, new Set([0]))).toEqual([]);
+  });
+
+  it('allows skipping a single change item only when its end changes', () => {
+    const singleChange = {
+      type: 'change',
+      status: 'pending',
+      read: [{ item: 0, isSkipped: false, note: null, waitsFor: [], isUnavailable: false }],
+      giveBack: [],
+    } as never as AskStep;
+    expect(canSkipStepItems(singleChange, { isBlocked: false, end: 'as-it-is' })).toBe(false);
+    expect(canSkipStepItems(singleChange, { isBlocked: false, end: '1h' })).toBe(true);
+    expect(isAllSkipped(singleChange, new Set([0]), 'as-it-is')).toBe(true);
+    expect(isAllSkipped(singleChange, new Set([0]), '1h')).toBe(false);
   });
 });
 

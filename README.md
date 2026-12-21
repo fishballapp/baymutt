@@ -43,7 +43,8 @@ answered every step. The owner sees only the agent's reply to them, so the agent
 background and shows the link once, alone on the last line of its final reply, never in an earlier
 message as well: a command that blocks first hides the link until it ends. Each step waits an
 hour. The owner sees which CLI login asks, why,
-and each step, and approves or rejects each one, with a note back to the agent if they like.
+and each step, approves or rejects each one (skipping individual items with an optional reason
+when they want most of a step), and may leave a note back to the agent.
 `ask` prints each step, and finishes it, as the owner answers it. An approved `access` step gives the path of
 a key file of the agent's own:
 
@@ -80,8 +81,9 @@ writes a value. `baymutt --help` lists them all; `baymutt ask --help` prints an 
 
   It works until it is revoked. The owner changes what it reads in the dashboard, and its key
   stays the same. Inside a sandbox, a key file's content works as `BAYMUTT_KEY`.
-- **A CLI before 0.12.0** still loads with a key it holds, and can no longer ask: upgrade. One
-  before 0.11.0 can no longer write either.
+- **A CLI before 0.13.0** still loads and answers unskipped asks, and does not read per-item skips
+  (and rejects an `access` or `change` step whose environments were narrowed): upgrade. One before
+  0.12.0 can no longer ask, and one before 0.11.0 can no longer write either.
 
 ### Loading values with varlock
 

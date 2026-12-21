@@ -9,6 +9,9 @@
  *                         aad = [askId, stepIndex, environmentId, name])         → stored on the item
  * note          = vouched(accountPriv → loginPub, text, info "baymutt-decision-note",
  *                         aad = [askId, stepIndex, decision])                    → stored on the step
+ * itemNote      = vouched(accountPriv → loginPub, text, info "baymutt-decision-item-note",
+ *                         aad = [askId, stepIndex, itemIndex, decision, environmentId, ...])
+ *                                                                                → stored on the item
  * ```
  *
  * A login holds no environment, so it cannot seal a value to one: it seals what it proposes to the
@@ -40,6 +43,7 @@ import { tuple } from './encoding.ts';
 
 const PROPOSED_VALUE_INFO = 'baymutt-proposed-value';
 const NOTE_INFO = 'baymutt-decision-note';
+const ITEM_NOTE_INFO = 'baymutt-decision-item-note';
 const HINT_INFO = 'baymutt-paste-hint';
 
 /** The API's `MAX_VALUE_BYTES`: a proposal becomes a value, so it is held to the same size. */
@@ -68,11 +72,31 @@ export type NoteStep = {
   readonly decision: 'approved' | 'rejected';
 };
 
+/**
+ * One item of a step that the owner skipped with a reason, bound to its place, step decision,
+ * environment and (for a `secrets` item) the secret's plain name so the store cannot swap items
+ * between the browser and the CLI.
+ */
+export type NoteItem = {
+  readonly askId: string;
+  readonly stepIndex: number;
+  readonly itemIndex: number;
+  readonly decision: 'approved' | 'rejected';
+  readonly environmentId: string;
+  /** The secret's plain name, for a `secrets` item; omitted for environment and key steps. */
+  readonly name?: string;
+};
+
 const itemAad = ({ askId, stepIndex, environmentId, name }: ItemSlot) =>
   tuple(askId, String(stepIndex), environmentId, name);
 
 const noteAad = ({ askId, stepIndex, decision }: NoteStep) =>
   tuple(askId, String(stepIndex), decision);
+
+const itemNoteAad = ({ askId, stepIndex, itemIndex, decision, environmentId, name }: NoteItem) =>
+  name === undefined
+    ? tuple(askId, String(stepIndex), String(itemIndex), decision, environmentId)
+    : tuple(askId, String(stepIndex), String(itemIndex), decision, environmentId, name);
 
 const utf8Within = (text: string, maxBytes: number, what: string): Uint8Array<ArrayBuffer> => {
   const bytes = utf8(text);
@@ -227,5 +251,50 @@ export const openNote = async ({
       aad: noteAad(step),
       box: fromBase64(ciphertext, 'the note'),
       what: 'the note',
+    }),
+  );
+
+/** The owner's reason for skipping an item, sealed to the login that asked. `loginPublicKey` must come from the vault's endorsement. */
+export const sealItemNote = async ({
+  accountKey,
+  loginPublicKey,
+  item,
+  note,
+}: {
+  readonly accountKey: PrivateKey;
+  readonly loginPublicKey: string;
+  readonly item: NoteItem;
+  readonly note: string;
+}): Promise<string> =>
+  toBase64(
+    await sealVouched({
+      sender: accountKey,
+      recipient: decodePublicKey(loginPublicKey, 'the login public key'),
+      info: ITEM_NOTE_INFO,
+      aad: itemNoteAad(item),
+      plaintext: utf8Within(note, MAX_NOTE_BYTES, 'the item reason'),
+    }),
+  );
+
+/** The owner's reason for skipping an item, opened by the login. Refused unless the pinned account key sealed it for this item. */
+export const openItemNote = async ({
+  loginKey,
+  accountPublicKey,
+  item,
+  ciphertext,
+}: {
+  readonly loginKey: PrivateKey;
+  readonly accountPublicKey: string;
+  readonly item: NoteItem;
+  readonly ciphertext: string;
+}): Promise<string> =>
+  fromUtf8(
+    await openVouched({
+      recipient: loginKey,
+      sender: decodePublicKey(accountPublicKey, 'the account public key'),
+      info: ITEM_NOTE_INFO,
+      aad: itemNoteAad(item),
+      box: fromBase64(ciphertext, 'the item reason'),
+      what: 'the item reason',
     }),
   );

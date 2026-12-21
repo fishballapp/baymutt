@@ -194,8 +194,8 @@ const setUpTheWorker = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) =>
     .getByRole('button', { name: 'Reveal proposed value for CLOUDFLARE_ACCOUNT_ID' })
     .click();
   check('Reveal shows the proposed value', (await page.getByText(ACCOUNT_ID).count()) === 1);
-  await page.getByLabel('STRIPE_SECRET_KEY').fill(STRIPE_KEY);
-  await page.getByLabel('RESEND_API_KEY').fill(RESEND_KEY);
+  await page.getByLabel('STRIPE_SECRET_KEY', { exact: true }).fill(STRIPE_KEY);
+  await page.getByLabel('RESEND_API_KEY', { exact: true }).fill(RESEND_KEY);
   await shoot(page, 'p06-ask-values');
   await page.getByRole('button', { name: 'Approve 5 secret changes' }).click();
   await page.getByRole('heading', { name: 'Ask answered' }).waitFor();
@@ -567,6 +567,134 @@ const expired = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
   await shootPhone(page, 'p14b-ask-expired-phone');
 };
 
+const skippedOf = (step: unknown): ReadonlyArray<unknown> => {
+  if (typeof step !== 'object' || step === null || !('skipped' in step)) return [];
+  return Array.isArray(step.skipped) ? step.skipped : [];
+};
+
+/**
+ * Skipping items per line: step 1 creates 1 of 2 environments with a reason, making step 2's
+ * secret in the skipped environment auto-unavailable; skipping an unwanted paste unblocks Approve.
+ */
+const skipItems = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
+  const envSkipReason = 'not needed for this test';
+  const secretSkipReason = 'use the staging webhook key instead';
+  const keepPasteValue = 'pk_test_made_up_partial_keep_value';
+  const ask = sendAsk(laptop, {
+    reason: 'set up partial worker environments',
+    steps: [
+      {
+        type: 'environments',
+        items: [
+          { op: 'create', environment: 'acme/worker/partial-keep' },
+          { op: 'create', environment: 'acme/worker/partial-skip' },
+        ],
+      },
+      {
+        type: 'secrets',
+        items: [
+          { op: 'paste', environment: 'acme/worker/partial-keep', name: 'PARTIAL_KEEP_KEY' },
+          { op: 'paste', environment: 'acme/worker/partial-keep', name: 'PARTIAL_SKIP_PASTE' },
+          { op: 'generate', environment: 'acme/worker/partial-skip', name: 'PARTIAL_UNAVAILABLE' },
+        ],
+      },
+    ],
+  });
+  await page.goto(ask.url);
+  await focusIs(page, 1, 'Create 2 environments');
+  await page.getByRole('button', { name: 'Skip acme/worker/partial-skip' }).click();
+  const envReason = page
+    .locator('.grants li.is-skipped')
+    .filter({ hasText: 'partial-skip' })
+    .getByLabel('Reason (optional)');
+  await envReason.waitFor();
+  await envReason.fill(envSkipReason);
+  check(
+    'skipping an environment updates the primary button and keeps the other item active',
+    (await page.getByRole('button', { name: 'Create 1 of 2 environments' }).isEnabled()) &&
+      (await page
+        .getByRole('button', { name: 'Undo skipping acme/worker/partial-skip' })
+        .count()) === 1,
+  );
+  await page.getByRole('button', { name: 'Create 1 of 2 environments' }).click();
+  await wordIs(page, 0, 'created · 1 skipped');
+  await focusIs(page, 2, 'Change 3 secrets in 2 environments');
+  check(
+    'a secret in the skipped environment is automatically unavailable, with no skip or undo control',
+    (await page.getByText('step 1 skipped it').count()) === 1 &&
+      (await page
+        .locator('.grants li.is-skipped')
+        .filter({ hasText: 'PARTIAL_UNAVAILABLE' })
+        .count()) === 1 &&
+      (await page.getByRole('button', { name: 'Skip PARTIAL_UNAVAILABLE' }).count()) === 0 &&
+      (await page.getByRole('button', { name: 'Undo skipping PARTIAL_UNAVAILABLE' }).count()) === 0,
+  );
+  await page.getByLabel('PARTIAL_KEEP_KEY', { exact: true }).fill(keepPasteValue);
+  check(
+    'Approve still waits while the second paste is empty',
+    await page.getByRole('button', { name: 'Approve 2 of 3 secret changes' }).isDisabled(),
+  );
+  await page.getByRole('button', { name: 'Skip PARTIAL_SKIP_PASTE' }).click();
+  const secretReason = page
+    .locator('.grants li.is-skipped')
+    .filter({ hasText: 'PARTIAL_SKIP_PASTE' })
+    .getByLabel('Reason (optional)');
+  await secretReason.waitFor();
+  await secretReason.fill(secretSkipReason);
+  check(
+    'skipping the unwanted paste unblocks Approve for the remaining secret',
+    await page.getByRole('button', { name: 'Approve 1 of 3 secret changes' }).isEnabled(),
+  );
+  await shoot(page, 'p16-ask-skip');
+  await shootPhone(page, 'p16b-ask-skip-phone');
+
+  // Reopen step 1 before finishing step 2 to inspect the decided skipped item and its reason.
+  await outlineItem(page, 0).click();
+  await focusIs(page, 1, 'Create 2 environments');
+  check(
+    'reopening a partially approved step shows the skipped item crossed out with its reason',
+    (await page.locator('.grants li.is-skipped').filter({ hasText: 'partial-skip' }).count()) ===
+      1 && (await page.getByText(`Your reason: “${envSkipReason}”`).count()) === 1,
+  );
+  await shoot(page, 'p17-ask-skip-decided');
+
+  await outlineItem(page, 1).click();
+  await focusIs(page, 2, 'Change 3 secrets in 2 environments');
+  await page.getByRole('button', { name: 'Approve 1 of 3 secret changes' }).click();
+  await page.getByRole('heading', { name: 'Ask answered' }).waitFor();
+  check(
+    'the answered outcome reports skipped counts per step',
+    (await page.locator('.outline-word').allInnerTexts()).join(',') ===
+      'created · 1 skipped,approved · 2 skipped',
+  );
+
+  const waited = waitAsk(laptop, ask.id);
+  const step0Skipped = skippedOf(waited.steps[0]);
+  const step1Skipped = skippedOf(waited.steps[1]);
+  check(
+    '`ask wait` exits 0 on partial approval and prints skipped items with their decrypted reasons',
+    waited.status === 0 &&
+      waited.steps.map(({ status }) => status).join(',') === 'approved,approved' &&
+      step0Skipped.length === 1 &&
+      JSON.stringify(step0Skipped).includes(envSkipReason) &&
+      step1Skipped.length === 2 &&
+      JSON.stringify(step1Skipped).includes(secretSkipReason),
+  );
+  const envs = (laptop.cli(['env', 'list']).json?.environments ?? []).map(
+    (environment: { name: string }) => environment.name,
+  );
+  const secretsInKeep = (
+    laptop.cli(['secret', 'list', 'acme/worker/partial-keep']).json?.secrets ?? []
+  ).map((secret: { name: string }) => secret.name);
+  check(
+    'only the kept environment and kept secret were created',
+    envs.includes('worker/partial-keep') &&
+      !envs.includes('worker/partial-skip') &&
+      secretsInKeep.includes('PARTIAL_KEEP_KEY') &&
+      !secretsInKeep.includes('PARTIAL_SKIP_PASTE'),
+  );
+};
+
 /**
  * Every step type approved and rejected on the ask page, and what the terminal then reads. Leaves
  * the agent key it made and the env that loads with it for later steps.
@@ -581,6 +709,7 @@ export const asks = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
   await writtenSince({ laptop, page });
   await withdrawn({ laptop, page });
   await expired({ laptop, page });
+  await skipItems({ laptop, page });
   await page.goto(`${WEB}/orgs/acme/asks`);
   await page.getByText('No asks waiting').waitFor();
   check('with nothing waiting, Asks shows its empty state', true);

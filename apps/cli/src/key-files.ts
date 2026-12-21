@@ -267,10 +267,12 @@ export const checkReads = Effect.fn('keyFiles.checkReads')(function* (
 export const handOut = Effect.fn('keyFiles.handOut')(function* ({
   keyId,
   read,
+  skipped = [],
   expiresAt,
 }: {
   readonly keyId: string;
   readonly read: ReadonlyArray<string>;
+  readonly skipped?: ReadonlyArray<string>;
   readonly expiresAt: number | null;
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -288,7 +290,7 @@ export const handOut = Effect.fn('keyFiles.handOut')(function* ({
     );
   }
   const token = stored.value.trim();
-  yield* checkReads(
+  const listed = yield* checkReads(
     read,
     token,
     usage(
@@ -296,7 +298,19 @@ export const handOut = Effect.fn('keyFiles.handOut')(function* ({
       'integrity',
     ),
   );
-  const environments = yield* addressesOf(read);
+  if (
+    skipped.some(environmentId => listed.some(({ id, canRead }) => id === environmentId && canRead))
+  ) {
+    return yield* usage(
+      `The store says key ${keyId} skipped an environment that it can read. Nothing was piped or handed out; it stays at ${keyFile}.`,
+      'integrity',
+    );
+  }
+  const readSet = new Set(read);
+  const environments = yield* addressesOf([
+    ...read,
+    ...listed.filter(({ id, canRead }) => canRead && !readSet.has(id)).map(({ id }) => id),
+  ]);
   const kept = yield* readCommand(keyId);
   if (Option.isNone(kept)) return { key: keyId, keyFile, expiresAt, environments };
   return yield* handingOut.withPermit(

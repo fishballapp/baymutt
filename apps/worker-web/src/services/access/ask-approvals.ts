@@ -1,7 +1,7 @@
-// What approving each type of ask step writes. Each answer is checked against the step as it was
-// read, then becomes one batch: a precondition, decided once in the statement that marks the step
-// approved and before anything else is written, and the effects, each conditioned on that
-// statement having taken. So a step happens whole or not at all, however many items it has.
+// What approving each type of ask step writes. Each answer is checked against the step's kept
+// items as they were read, then becomes one batch: a precondition, decided once in the statement
+// that marks the step approved and before anything else is written, and the effects, each
+// conditioned on that statement having taken. So a step's kept items happen whole or not at all.
 import {
   type Actor,
   type ApproveStepPayload,
@@ -369,7 +369,7 @@ export const askApprovals = ({
     }
     const answered = values.map(value => {
       const item = sealing.find(ask => ask.position === value.item);
-      const shown = step.items[value.item];
+      const shown = step.items.find(entry => entry.item === value.item);
       if (item?.secretName == null || shown === undefined || !('nextVersion' in shown)) {
         throw new Error(`ask ${ask.id}: value ${value.item} has no item`);
       }

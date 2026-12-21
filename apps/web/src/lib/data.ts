@@ -15,6 +15,7 @@ import {
   type PairingRequest,
   type Secret,
   type ServiceAccount,
+  type SkippedItem,
 } from '@baymutt/api';
 import {
   approvePairing,
@@ -31,6 +32,7 @@ import {
   openValue,
   randomToken,
   rewrapNamesKey,
+  sealItemNote,
   sealName,
   sealNote,
   sealValue,
@@ -1179,30 +1181,101 @@ export const askAtom = perOwner(owner =>
   ),
 );
 
-/** The answer's note, sealed to the login that asked and bound to this step and this decision. */
-const sealedNote = Effect.fnUntraced(function* (
+/** One item skipped by the owner (or unavailable), with an optional plain-text reason. */
+export type SkippedInput = {
+  readonly item: number;
+  readonly reason: string;
+};
+
+/**
+ * The answer's step note and any skipped items (with their optional reasons), sealed to the login
+ * that asked and bound to this step, item identity, and decision.
+ */
+const sealedAnswer = Effect.fnUntraced(function* (
   owner: Owner,
   ask: OpenedAsk,
+  step: OpenedAskStep,
   {
-    index,
     decision,
     note,
-  }: { readonly index: number; readonly decision: 'approved' | 'rejected'; readonly note: string },
+    skipped,
+  }: {
+    readonly decision: 'approved' | 'rejected';
+    readonly note: string;
+    readonly skipped: ReadonlyArray<SkippedInput>;
+  },
 ) {
-  if (note === '') return {};
-  const maker = yield* keys(
-    () => endorsedReader(owner, ask.maker),
-    'Could not verify the CLI login to seal your note. Nothing was sent.',
+  const entries = decision === 'rejected' ? skipped.filter(({ reason }) => reason !== '') : skipped;
+  const hasItemReason = entries.some(({ reason }) => reason !== '');
+  const hasAnyNote = note !== '' || hasItemReason;
+  const sealingWhat = (() => {
+    if (note !== '' && hasItemReason) return 'your note and reason';
+    if (hasItemReason) return 'your reason';
+    return 'your note';
+  })();
+  const maker = hasAnyNote
+    ? yield* keys(
+        () => endorsedReader(owner, ask.maker),
+        `Could not verify the CLI login to seal ${sealingWhat}. Nothing was sent.`,
+      )
+    : null;
+  const sealedStepNote =
+    maker !== null && note !== ''
+      ? yield* keys(() =>
+          sealNote({
+            accountKey: owner.accountKey,
+            loginPublicKey: maker.publicKey,
+            step: { askId: ask.id, stepIndex: step.index, decision },
+            note,
+          }),
+        )
+      : undefined;
+  const itemIdentityOf = (itemIndex: number) => {
+    if (step.type === 'secrets') {
+      const found = step.items.find(each => each.item === itemIndex);
+      if (found === undefined || found.openedName === null) return null;
+      return { environmentId: found.environmentId, name: found.openedName };
+    }
+    const envItems = (() => {
+      if (step.type === 'access') return step.read;
+      if (step.type === 'change') return [...step.read, ...step.giveBack];
+      return step.items;
+    })();
+    const found = envItems.find(each => each.item === itemIndex);
+    return found === undefined ? null : { environmentId: found.environmentId };
+  };
+  const sealedSkipped: ReadonlyArray<SkippedItem> = yield* Effect.forEach(
+    entries,
+    ({ item, reason }) =>
+      Effect.gen(function* () {
+        if (maker === null || reason === '') return { item };
+        const identity = itemIdentityOf(item);
+        if (identity === null) {
+          return yield* NOTHING_SENT(
+            'Could not verify the item to seal your reason. Nothing was sent.',
+          );
+        }
+        const sealedReason = yield* keys(() =>
+          sealItemNote({
+            accountKey: owner.accountKey,
+            loginPublicKey: maker.publicKey,
+            item: {
+              askId: ask.id,
+              stepIndex: step.index,
+              itemIndex: item,
+              decision,
+              ...identity,
+            },
+            note: reason,
+          }),
+        );
+        return { item, note: sealedReason };
+      }),
+    { concurrency: 'unbounded' },
   );
   return {
-    note: yield* keys(() =>
-      sealNote({
-        accountKey: owner.accountKey,
-        loginPublicKey: maker.publicKey,
-        step: { askId: ask.id, stepIndex: index, decision },
-        note,
-      }),
-    ),
+    ...(sealedStepNote !== undefined && { note: sealedStepNote }),
+    ...(sealedSkipped.length > 0 && { skipped: sealedSkipped }),
   };
 });
 
@@ -1282,70 +1355,75 @@ const readAnswer = Effect.fnUntraced(function* (
 /**
  * Each value a secrets step writes, sealed here to the key the vault proves for its environment,
  * for the slot the page read: the proposed value as the vault opened it, the one the owner
- * pasted (by the item's place in the step), or a new random one nobody sees.
+ * pasted (by the item's `item` index), or a new random one nobody sees. Skipped items are omitted.
  */
 const secretValues = Effect.fnUntraced(function* (
   owner: Owner,
   ask: OpenedAsk,
   step: Extract<OpenedAskStep, { readonly type: 'secrets' }>,
   pasted: ReadonlyMap<number, string>,
+  skippedSet: ReadonlySet<number>,
 ) {
   const { namesKeys } = yield* currentNamesKeys(owner);
-  const values = yield* Effect.forEach(step.items, (item, position) =>
-    Effect.gen(function* () {
-      if (item.op !== 'set' && item.op !== 'paste' && item.op !== 'generate') return [];
-      const { nextVersion, keyVersion, environmentId } = item;
-      if (nextVersion === null || keyVersion === null) {
-        return yield* NOTHING_SENT(
-          'The environment does not exist yet. Approve the step that creates it first. Nothing was sent.',
-        );
-      }
-      yield* reopenEnvironments(namesKeys, ask.org.id, [item]);
-      const name = yield* reopenShown(namesKeys, {
-        orgId: ask.org.id,
-        scopeId: environmentId,
-        name: item.name,
-        sealedName: item.sealedName,
-        shown: item.openedName,
-        what: 'This step',
-      });
-      const value = yield* (() => {
-        if (item.op === 'generate') return Effect.succeed(randomToken());
-        if (item.op === 'paste') {
-          const typed = pasted.get(position) ?? '';
-          return typed === ''
-            ? Effect.fail(new OwnerError({ message: `Paste a value for ${name}.` }))
-            : Effect.succeed(typed);
+  const kept = step.items.filter(({ item }) => !skippedSet.has(item));
+  const values = yield* Effect.forEach(
+    kept,
+    entry =>
+      Effect.gen(function* () {
+        if (entry.op !== 'set' && entry.op !== 'paste' && entry.op !== 'generate') return [];
+        const { nextVersion, keyVersion, environmentId } = entry;
+        if (nextVersion === null || keyVersion === null) {
+          return yield* NOTHING_SENT(
+            'The environment does not exist yet. Approve the step that creates it first. Nothing was sent.',
+          );
         }
-        return item.proposed === null
-          ? Effect.fail(
-              NOTHING_SENT(`Could not verify the proposed value for ${name}. Nothing was sent.`),
-            )
-          : Effect.succeed(item.proposed);
-      })();
-      const proven = yield* ownedEnvironment(owner, environmentId);
-      if (proven.keyVersion !== keyVersion) {
-        return yield* NOTHING_SENT(
-          'The environment key changed. Nothing was sent. Refresh the ask and try again.',
+        yield* reopenEnvironments(namesKeys, ask.org.id, [entry]);
+        const name = yield* reopenShown(namesKeys, {
+          orgId: ask.org.id,
+          scopeId: environmentId,
+          name: entry.name,
+          sealedName: entry.sealedName,
+          shown: entry.openedName,
+          what: 'This step',
+        });
+        const value = yield* (() => {
+          if (entry.op === 'generate') return Effect.succeed(randomToken());
+          if (entry.op === 'paste') {
+            const typed = pasted.get(entry.item) ?? '';
+            return typed === ''
+              ? Effect.fail(new OwnerError({ message: `Paste a value for ${name}.` }))
+              : Effect.succeed(typed);
+          }
+          return entry.proposed === null
+            ? Effect.fail(
+                NOTHING_SENT(`Could not verify the proposed value for ${name}. Nothing was sent.`),
+              )
+            : Effect.succeed(entry.proposed);
+        })();
+        const proven = yield* ownedEnvironment(owner, environmentId);
+        if (proven.keyVersion !== keyVersion) {
+          return yield* NOTHING_SENT(
+            'The environment key changed. Nothing was sent. Refresh the ask and try again.',
+          );
+        }
+        const ciphertext = yield* keys(() =>
+          sealValue({
+            environmentPublicKey: proven.publicKey,
+            slot: { environmentId, keyVersion, name, version: nextVersion },
+            value,
+          }),
         );
-      }
-      const ciphertext = yield* keys(() =>
-        sealValue({
-          environmentPublicKey: proven.publicKey,
-          slot: { environmentId, keyVersion, name, version: nextVersion },
-          value,
-        }),
-      );
-      return [{ item: position, version: nextVersion, keyVersion, ciphertext }];
-    }),
+        return [{ item: entry.item, version: nextVersion, keyVersion, ciphertext }];
+      }),
+    { concurrency: 'unbounded' },
   );
   return values.flat();
 });
 
 /**
- * Approves `step` with what this browser makes for it from what the page showed and what the owner
- * chose, and `sealed`, the note if any. Each type is sent on its own: the client takes one payload
- * shape per call.
+ * Approves `step` with what this browser makes for its kept items from what the page showed and
+ * what the owner chose, and `sealed`, the note and skipped items if any. Each type is sent on its
+ * own: the client takes one payload shape per call.
  */
 const sendApproval = Effect.fnUntraced(function* (
   owner: Owner,
@@ -1354,34 +1432,41 @@ const sendApproval = Effect.fnUntraced(function* (
   {
     pasted,
     expiresAt,
+    skippedSet,
     sealed,
   }: {
     readonly pasted: ReadonlyMap<number, string>;
     /** The owner's end for a key: null for none; undefined keeps a changed key's own. */
     readonly expiresAt: number | null | undefined;
-    readonly sealed: { readonly note?: string };
+    readonly skippedSet: ReadonlySet<number>;
+    readonly sealed: { readonly note?: string; readonly skipped?: ReadonlyArray<SkippedItem> };
   },
 ) {
   const params = { id: ask.id, index: step.index };
   if (step.type === 'environments') {
+    const kept = step.items.filter(({ item }) => !skippedSet.has(item));
     const { namesKeys } = yield* currentNamesKeys(owner);
-    yield* reopenEnvironments(namesKeys, ask.org.id, step.items);
-    const creates = step.items.filter(({ op }) => op === 'create');
+    yield* reopenEnvironments(namesKeys, ask.org.id, kept);
+    const creates = kept.filter(({ op }) => op === 'create');
     if (creates.some(({ openedEnvironmentName }) => !isEnvironmentName(openedEnvironmentName))) {
       return yield* NOTHING_SENT('An environment name is invalid. Nothing was sent.');
     }
-    const made = yield* Effect.forEach(creates, ({ environmentId }) =>
-      Effect.map(environmentKeyPair(owner, environmentId), keyPair => ({
-        environmentId,
-        ...keyPair,
-      })),
+    const made = yield* Effect.forEach(
+      creates,
+      ({ environmentId }) =>
+        Effect.map(environmentKeyPair(owner, environmentId), keyPair => ({
+          environmentId,
+          ...keyPair,
+        })),
+      { concurrency: 'unbounded' },
     );
     return yield* ApiClient.use(client =>
       client.asks.approveStep({ params, payload: { type: step.type, creates: made, ...sealed } }),
     );
   }
   if (step.type === 'access') {
-    const read = yield* readAnswer(owner, ask, { key: step.key, read: step.read, others: [] });
+    const keptRead = step.read.filter(({ item }) => !skippedSet.has(item));
+    const read = yield* readAnswer(owner, ask, { key: step.key, read: keptRead, others: [] });
     return yield* ApiClient.use(client =>
       client.asks.approveStep({
         params,
@@ -1390,10 +1475,12 @@ const sendApproval = Effect.fnUntraced(function* (
     );
   }
   if (step.type === 'change') {
+    const keptRead = step.read.filter(({ item }) => !skippedSet.has(item));
+    const keptGiveBack = step.giveBack.filter(({ item }) => !skippedSet.has(item));
     const read = yield* readAnswer(owner, ask, {
       key: step.key,
-      read: step.read,
-      others: step.giveBack,
+      read: keptRead,
+      others: keptGiveBack,
     });
     return yield* ApiClient.use(client =>
       client.asks.approveStep({
@@ -1407,7 +1494,7 @@ const sendApproval = Effect.fnUntraced(function* (
       }),
     );
   }
-  const values = yield* secretValues(owner, ask, step, pasted);
+  const values = yield* secretValues(owner, ask, step, pasted, skippedSet);
   return yield* ApiClient.use(client =>
     client.asks.approveStep({ params, payload: { type: step.type, values, ...sealed } }),
   );
@@ -1425,9 +1512,9 @@ const ASK_KEYS = [
 ] as const;
 
 /**
- * Approves one step, making in this browser what it names. One write, so the store has all of it
- * or none. One per step (`<ask id>/<index>`), so an answer in flight or failed on one step is not
- * another's.
+ * Approves one step, making in this browser what its kept items name. One write, so the store has
+ * all of it or none. One per step (`<ask id>/<index>`), so an answer in flight or failed on one
+ * step is not another's.
  */
 export const approveStepAtom = Atom.family((_step: string) =>
   ApiClient.runtime.fn(
@@ -1438,6 +1525,7 @@ export const approveStepAtom = Atom.family((_step: string) =>
       note,
       pasted,
       expiresAt,
+      skipped = [],
     }: {
       readonly owner: Owner;
       readonly ask: OpenedAsk;
@@ -1445,12 +1533,18 @@ export const approveStepAtom = Atom.family((_step: string) =>
       readonly note: string;
       readonly pasted: ReadonlyMap<number, string>;
       readonly expiresAt: number | null | undefined;
+      readonly skipped?: ReadonlyArray<SkippedInput>;
     }) =>
       Effect.gen(function* () {
         const step = ask.steps[index];
         if (step === undefined) return yield* Effect.die(`ask ${ask.id} has no step ${index}`);
-        const sealed = yield* sealedNote(owner, ask, { index, decision: 'approved', note });
-        return yield* sendApproval(owner, ask, step, { pasted, expiresAt, sealed });
+        const sealed = yield* sealedAnswer(owner, ask, step, {
+          decision: 'approved',
+          note,
+          skipped,
+        });
+        const skippedSet = new Set(skipped.map(({ item }) => item));
+        return yield* sendApproval(owner, ask, step, { pasted, expiresAt, skippedSet, sealed });
       }).pipe(
         faultsAsDefects,
         // Refusals the page answers by reading the ask again: the step then shows why, and what
@@ -1459,7 +1553,8 @@ export const approveStepAtom = Atom.family((_step: string) =>
           StepNotApprovableError: () =>
             Effect.fail(
               new OwnerError({
-                message: 'This step can no longer be approved. The ask has been refreshed.',
+                message:
+                  'What this step needs changed. The ask has been refreshed; review the step and try again.',
               }),
             ),
           VersionConflictError: () =>
@@ -1476,7 +1571,7 @@ export const approveStepAtom = Atom.family((_step: string) =>
   ),
 );
 
-/** Rejects one step, with the owner's note when there is one. One per step, as approving is. */
+/** Rejects one step, with the owner's note and any per-item skip reasons. One per step. */
 export const rejectStepAtom = Atom.family((_step: string) =>
   ApiClient.runtime.fn(
     ({
@@ -1484,14 +1579,22 @@ export const rejectStepAtom = Atom.family((_step: string) =>
       ask,
       index,
       note,
+      skipped = [],
     }: {
       readonly owner: Owner;
       readonly ask: OpenedAsk;
       readonly index: number;
       readonly note: string;
+      readonly skipped?: ReadonlyArray<SkippedInput>;
     }) =>
       Effect.gen(function* () {
-        const sealed = yield* sealedNote(owner, ask, { index, decision: 'rejected', note });
+        const step = ask.steps[index];
+        if (step === undefined) return yield* Effect.die(`ask ${ask.id} has no step ${index}`);
+        const sealed = yield* sealedAnswer(owner, ask, step, {
+          decision: 'rejected',
+          note,
+          skipped,
+        });
         return yield* ApiClient.use(client =>
           client.asks.rejectStep({ params: { id: ask.id, index }, payload: sealed }),
         );

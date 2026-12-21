@@ -1478,6 +1478,17 @@ button.outline-item:hover,
   align-items: baseline;
   gap: 16px;
 }
+.grants li:has(.icon-btn, .quiet),
+.line:has(.icon-btn, .quiet) {
+  align-items: center;
+}
+.line-end {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  text-align: right;
+}
 /* A proposed value on its line: masked, its size, Reveal. */
 .line-value {
   display: flex;
@@ -1485,6 +1496,21 @@ button.outline-item:hover,
   align-items: center;
   gap: 8px;
   white-space: nowrap;
+}
+/* A skipped or unavailable item: crossed out and muted, with an optional reason field or note. */
+.grants li.is-skipped .item-name,
+.grants li.is-skipped .item-name .code {
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--muted);
+}
+.item-reason {
+  margin-top: 4px;
+}
+.item-said {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
 }
 /* What replaces a decision once it is answered, missing or spent. */
 .outcome h1 {

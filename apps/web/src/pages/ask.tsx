@@ -1,6 +1,7 @@
-// The page `baymutt ask` links to: one ask, a reason and ordered steps, each decided whole here.
-// Who asks and why, an outline of the steps, then one step open; answering it opens the next that
-// can be answered. Everything a step makes is made in this browser (data.ts: `approveStepAtom`).
+// The page `baymutt ask` links to: one ask, a reason and ordered steps, each decided here (with
+// optional per-item skips). Who asks and why, an outline of the steps, then one step open;
+// answering it opens the next that can be answered. Everything a step makes is made in this
+// browser (data.ts: `approveStepAtom`).
 
 import { Button as BaseButton } from '@base-ui/react/button';
 import type { Ask } from '@baymutt/api';
@@ -39,8 +40,13 @@ import { Code } from '../components/ui/text.tsx';
 import {
   approveLabel,
   type Blocked,
+  canSkipStepItems,
+  decidedWord,
+  effectiveSkipped,
+  isAllSkipped,
   nextFocus,
   statusWord,
+  stepItems,
   stepsWords,
   stepTitle,
 } from '../lib/asks.ts';
@@ -61,18 +67,31 @@ import { failureMessage } from '../lib/result.ts';
 const blockedOf = (step: OpenedAskStep): Blocked => {
   if (step.status !== 'pending') return null;
   if (step.canOnlyReject) return 'gone';
-  const names = (() => {
-    if (step.type === 'access') return step.read.map(item => item.openedEnvironmentName);
+  const isUnopenedEnvironment = (item: {
+    readonly environmentName: string | null;
+    readonly openedEnvironmentName: string | null;
+    readonly isUnavailable: boolean;
+  }) =>
+    item.openedEnvironmentName === null && (!item.isUnavailable || item.environmentName !== null);
+  const hasUnopened = (() => {
+    if (step.type === 'access') return step.read.some(isUnopenedEnvironment);
     if (step.type === 'change') {
-      return [...step.read, ...step.giveBack].map(item => item.openedEnvironmentName);
+      return [...step.read, ...step.giveBack].some(isUnopenedEnvironment);
     }
-    if (step.type === 'environments') return step.items.map(item => item.openedEnvironmentName);
-    return step.items.flatMap(item => [item.openedEnvironmentName, item.openedName]);
+    if (step.type === 'environments') return step.items.some(isUnopenedEnvironment);
+    return step.items.some(
+      item =>
+        isUnopenedEnvironment(item) ||
+        (item.openedName === null && (!item.isUnavailable || item.sealedName !== null)),
+    );
   })();
-  if (names.includes(null)) return 'unopened';
+  if (hasUnopened) return 'unopened';
   if (
     step.type === 'secrets' &&
-    step.items.some(item => item.op === 'set' && item.proposed === null)
+    step.items.some(
+      item =>
+        item.op === 'set' && item.proposed === null && (!item.isUnavailable || item.value !== null),
+    )
   ) {
     return 'unverified';
   }
@@ -90,14 +109,16 @@ const askedEnd = (step: OpenedAskStep): End | null => {
 
 /** What the owner has typed and chosen on a step, kept while focus moves and through a refusal. */
 type Draft = {
-  /** By the item's place in the step. */
+  /** By the item's `item` index in the step. */
   readonly pasted: ReadonlyMap<number, string>;
+  /** User-skipped items by `item` index, mapped to their optional reason. */
+  readonly skipped: ReadonlyMap<number, string>;
   /** Null while the note field is closed. */
   readonly note: string | null;
   readonly end: End | null;
 };
 
-const EMPTY_DRAFT: Draft = { pasted: new Map(), note: null, end: null };
+const EMPTY_DRAFT: Draft = { pasted: new Map(), skipped: new Map(), note: null, end: null };
 
 const noteBytes = (note: string) => new TextEncoder().encode(note).length;
 
@@ -174,9 +195,14 @@ const OpenStep = ({
   readonly step: OpenedAskStep;
   readonly draft: Draft;
   readonly onDraft: (draft: Draft) => void;
-  readonly onAnswered: (answered: Ask, note: string) => void;
+  readonly onAnswered: (
+    answered: Ask,
+    note: string,
+    sentReasons: ReadonlyMap<number, string>,
+  ) => void;
 }) => {
   const owner = useOwner();
+  const [justSkippedItem, setJustSkippedItem] = useState<number | null>(null);
   const atomKey = `${ask.id}/${step.index}`;
   const approving = useAtomValue(approveStepAtom(atomKey));
   const rejecting = useAtomValue(rejectStepAtom(atomKey));
@@ -188,25 +214,74 @@ const OpenStep = ({
   const asked = askedEnd(step);
   const end = draft.end ?? asked;
   const note = draft.note ?? '';
+  const items = stepItems(step);
+  const unavailableSet = new Set(
+    items.filter(({ isUnavailable }) => isUnavailable).map(({ item }) => item),
+  );
+  const skipped = effectiveSkipped(step, new Set(draft.skipped.keys()));
+  const canSkip = canSkipStepItems(step, { isBlocked, end });
+  const allSkipped = !isBlocked && isAllSkipped(step, skipped, end);
   const isNoteTooLong = noteBytes(note) > MAX_NOTE_BYTES;
+  const hasTooLongReason =
+    !isBlocked &&
+    [...draft.skipped.entries()].some(
+      ([itemIndex, reason]) => !unavailableSet.has(itemIndex) && noteBytes(reason) > MAX_NOTE_BYTES,
+    );
+  const isNoteInvalid = isNoteTooLong || hasTooLongReason;
   const isBusy = approving.waiting || rejecting.waiting;
-  const waits = isBlocked ? null : waitsOf({ ask, step, makers, pasted: draft.pasted });
-  const { label, working, isDanger } = approveLabel(step);
-  const makes = isBlocked ? null : makesOf(step, ask.maker.name);
-  const then =
-    isBlocked || waits !== null
+  const waits =
+    isBlocked || allSkipped
       ? null
-      : thenOf(step, {
-          isNever: end === 'never',
-          givesBackAll:
-            step.type === 'change' &&
-            step.holds.length > 0 &&
-            step.holds.every(held =>
-              step.giveBack.some(({ environmentId }) => environmentId === held.environmentId),
-            ),
-        });
+      : waitsOf({ ask, step, makers, pasted: draft.pasted, skippedItems: skipped });
+  const { label, working, isDanger } = approveLabel(step, skipped);
+  const makes = isBlocked || allSkipped ? null : makesOf(step, ask.maker.name, skipped);
+  const then = (() => {
+    if (isBlocked || waits !== null) return null;
+    if (allSkipped) {
+      return step.type === 'change'
+        ? 'Nothing left to change. Reject this step instead.'
+        : 'Every item is skipped. Reject this step instead.';
+    }
+    return thenOf(step, {
+      isNever: end === 'never',
+      givesBackAll:
+        step.type === 'change' &&
+        step.holds.length > 0 &&
+        step.read.every(({ item }) => skipped.has(item)) &&
+        step.holds.every(held =>
+          step.giveBack.some(
+            ({ item, environmentId }) => !skipped.has(item) && environmentId === held.environmentId,
+          ),
+        ),
+      skippedItems: skipped,
+    });
+  })();
+  const skippedPayload = isBlocked
+    ? []
+    : items.flatMap(entry => {
+        const drafted = draft.skipped.get(entry.item);
+        if (entry.isUnavailable) {
+          // Keep a valid reason typed before a refresh marked this item unavailable (when the item
+          // still has an opened name to bind it to); never let a hidden oversized draft block approval.
+          const canSealUnavailableReason = !('openedName' in entry) || entry.openedName !== null;
+          const keptReason =
+            canSealUnavailableReason &&
+            drafted !== undefined &&
+            noteBytes(drafted) <= MAX_NOTE_BYTES
+              ? drafted
+              : '';
+          return [{ item: entry.item, reason: keptReason }];
+        }
+        return drafted === undefined ? [] : [{ item: entry.item, reason: drafted }];
+      });
   const answered = (exit: Exit.Exit<Ask, unknown>) => {
-    if (Exit.isSuccess(exit)) onAnswered(exit.value, note);
+    if (!Exit.isSuccess(exit)) return;
+    const sentReasons = new Map(
+      skippedPayload
+        .filter(({ reason }) => reason !== '')
+        .map(({ item, reason }) => [item, reason]),
+    );
+    onAnswered(exit.value, note, sentReasons);
   };
   return (
     <>
@@ -217,9 +292,25 @@ const OpenStep = ({
         isOnly={ask.steps.length === 1}
         answer={{
           pasted: draft.pasted,
-          onPaste: (position, value) =>
-            onDraft({ ...draft, pasted: new Map(draft.pasted).set(position, value) }),
+          onPaste: (item, value) =>
+            onDraft({ ...draft, pasted: new Map(draft.pasted).set(item, value) }),
+          skipped: draft.skipped,
+          onSkip: item => {
+            setJustSkippedItem(item);
+            onDraft({ ...draft, skipped: new Map(draft.skipped).set(item, '') });
+          },
+          onUnskip: item => {
+            if (justSkippedItem === item) setJustSkippedItem(null);
+            const next = new Map(draft.skipped);
+            next.delete(item);
+            onDraft({ ...draft, skipped: next });
+          },
+          onReason: (item, reason) =>
+            onDraft({ ...draft, skipped: new Map(draft.skipped).set(item, reason) }),
+          justSkippedItem,
+          canSkip,
           isBlocked,
+          isBusy,
         }}
       />
       {makes !== null && <p className="makes">{makes}</p>}
@@ -251,7 +342,7 @@ const OpenStep = ({
           <Button
             size="lg"
             kind={isDanger ? 'danger' : 'primary'}
-            disabled={isBusy || waits !== null || isNoteTooLong}
+            disabled={isBusy || allSkipped || waits !== null || isNoteInvalid}
             isPending={approving.waiting}
             pendingLabel={working}
             onClick={async () => {
@@ -268,6 +359,7 @@ const OpenStep = ({
                   note,
                   pasted: draft.pasted,
                   expiresAt,
+                  skipped: skippedPayload,
                 }),
               );
             }}
@@ -277,10 +369,12 @@ const OpenStep = ({
         )}
         <Button
           size="lg"
-          disabled={isBusy || isNoteTooLong}
+          disabled={isBusy || isNoteInvalid}
           isPending={rejecting.waiting}
           pendingLabel="Rejecting…"
-          onClick={async () => answered(await reject({ owner, ask, index: step.index, note }))}
+          onClick={async () =>
+            answered(await reject({ owner, ask, index: step.index, note, skipped: skippedPayload }))
+          }
         >
           Reject
         </Button>
@@ -324,8 +418,8 @@ const OpenStep = ({
 
 /** The outline: every step on one line, its number, what it does and how it stands. */
 const OutlineWord = ({ step }: { readonly step: OpenedAskStep }) => {
-  const word = statusWord(step);
-  if (word !== null) return word.toLowerCase();
+  const word = decidedWord(step);
+  if (word !== null) return word;
   if (blockedOf(step) !== null) return <span className="warn">reject only</span>;
   if (step.waitsFor.length > 0) return `waits for ${stepsWords(step.waitsFor)}`;
   return null;
@@ -335,6 +429,9 @@ const AskDecision = ({ ask }: { readonly ask: OpenedAsk }) => {
   const [focus, setFocus] = useState<number | null>(null);
   const [drafts, setDrafts] = useState<ReadonlyMap<number, Draft>>(new Map());
   const [sentNotes, setSentNotes] = useState<ReadonlyMap<number, string>>(new Map());
+  const [sentItemNotes, setSentItemNotes] = useState<
+    ReadonlyMap<number, ReadonlyMap<number, string>>
+  >(new Map());
   // Moving focus by an answer or the outline takes keyboard focus to the step's heading.
   const [hasMoved, setMoved] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -350,8 +447,11 @@ const AskDecision = ({ ask }: { readonly ask: OpenedAsk }) => {
     setFocus(index);
     setMoved(true);
   };
-  const onAnswered = (answered: Ask, note: string) => {
+  const onAnswered = (answered: Ask, note: string, sentReasons: ReadonlyMap<number, string>) => {
     setSentNotes(new Map(sentNotes).set(step.index, note));
+    if (sentReasons.size > 0) {
+      setSentItemNotes(new Map(sentItemNotes).set(step.index, sentReasons));
+    }
     const after = ask.steps.map(each => {
       const fresh = answered.steps[each.index];
       return fresh === undefined
@@ -386,6 +486,7 @@ const AskDecision = ({ ask }: { readonly ask: OpenedAsk }) => {
           step={step}
           makers={makersOf(ask)}
           answer={null}
+          sentItemNotes={sentItemNotes.get(step.index)}
           isOnly={ask.steps.length === 1}
         />
         <Decided ask={ask} step={step} sentNote={sentNotes.get(step.index)} />
@@ -451,7 +552,7 @@ const Results = ({ ask }: { readonly ask: OpenedAsk }) => (
         <span className="outline-item">
           <span className="num">{step.index + 1}</span>
           <span className="t">{stepTitle(step)}</span>
-          <span className="outline-word t-small">{statusWord(step)?.toLowerCase()}</span>
+          <span className="outline-word t-small">{decidedWord(step)}</span>
         </span>
       </li>
     ))}

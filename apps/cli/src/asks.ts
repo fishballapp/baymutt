@@ -2,7 +2,7 @@
 // answers it. `baymutt ask` keeps, before it sends, what each step asked for in an owner-only file
 // beside the keys (`<ask id>.ask`); `ask wait` checks the store's answer against that record,
 // never against what the store says the ask was, and notes there each step it has finished.
-import type { Ask } from '@baymutt/api';
+import type { Ask, AskStep } from '@baymutt/api';
 import * as Effect from 'effect/Effect';
 import * as FileSystem from 'effect/FileSystem';
 import * as Option from 'effect/Option';
@@ -13,18 +13,58 @@ import { Settings } from './settings.ts';
 
 const ids = Schema.Array(Schema.String);
 
+const AskedEnvironmentItemSchema = Schema.Struct({
+  op: Schema.Literals(['create', 'delete', 'restore']),
+  environmentId: Schema.String,
+  environment: Schema.String,
+});
+
+const AskedAccessItemSchema = Schema.Struct({
+  environmentId: Schema.String,
+  environment: Schema.String,
+});
+
+const AskedChangeItemSchema = Schema.Struct({
+  op: Schema.Literals(['read', 'give-back']),
+  environmentId: Schema.String,
+  environment: Schema.String,
+});
+
+const AskedSecretItemSchema = Schema.Struct({
+  op: Schema.Literals(['set', 'paste', 'generate', 'delete', 'restore', 'rollback']),
+  environmentId: Schema.String,
+  environment: Schema.String,
+  name: Schema.String,
+  /** The secret's stored blind index as sent to the store, checked against `GET /asks/:id`. */
+  storedName: Schema.optionalKey(Schema.String),
+  /** For `rollback`: the version number asked for. */
+  version: Schema.optionalKey(Schema.Int),
+});
+
 /** What one step asked for, as typed here: what its answer is checked against. */
 const AskedStepSchema = Schema.Union([
-  Schema.Struct({ type: Schema.Literal('environments') }),
-  Schema.Struct({ type: Schema.Literal('access'), keyId: Schema.String, read: ids }),
+  Schema.Struct({
+    type: Schema.Literal('environments'),
+    items: Schema.optionalKey(Schema.Array(AskedEnvironmentItemSchema)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal('access'),
+    keyId: Schema.String,
+    read: ids,
+    items: Schema.optionalKey(Schema.Array(AskedAccessItemSchema)),
+  }),
   Schema.Struct({
     type: Schema.Literal('change'),
     keyId: Schema.String,
     read: ids,
     giveBack: ids,
     asksNewEnd: Schema.Boolean,
+    items: Schema.optionalKey(Schema.Array(AskedChangeItemSchema)),
   }),
-  Schema.Struct({ type: Schema.Literal('secrets') }),
+  Schema.Struct({
+    type: Schema.Literal('secrets'),
+    items: Schema.optionalKey(Schema.Array(AskedSecretItemSchema)),
+  }),
 ]);
 export type AskedStep = typeof AskedStepSchema.Type;
 
@@ -109,10 +149,80 @@ export const askUrl = Effect.fn('asks.url')(function* ({ id, org }: Pick<Ask, 'i
 const keyOf = (step: { readonly type: string; readonly key?: { readonly id: string } }) =>
   step.key?.id ?? null;
 
+/** Whether the store's returned items match what this computer asked for, when kept in the record. */
+const hasSameItems = (asked: AskedStep, step: AskStep): boolean => {
+  if (asked.items === undefined) return true;
+  if (asked.type === 'environments' && step.type === 'environments') {
+    const expected = asked.items;
+    return (
+      step.items.length === expected.length &&
+      step.items.every(
+        (returned, index) =>
+          returned.item === index &&
+          returned.op === expected[index]?.op &&
+          returned.environmentId === expected[index]?.environmentId,
+      )
+    );
+  }
+  if (asked.type === 'access' && step.type === 'access') {
+    const expected = asked.items;
+    return (
+      step.read.length === expected.length &&
+      step.read.every(
+        (returned, index) =>
+          returned.item === index && returned.environmentId === expected[index]?.environmentId,
+      )
+    );
+  }
+  if (asked.type === 'change' && step.type === 'change') {
+    const expected = asked.items;
+    const returned = [
+      ...step.read.map(entry => ({ ...entry, op: 'read' as const })),
+      ...step.giveBack.map(entry => ({ ...entry, op: 'give-back' as const })),
+    ];
+    return (
+      returned.length === expected.length &&
+      returned.every(
+        (entry, index) =>
+          entry.item === index &&
+          entry.op === expected[index]?.op &&
+          entry.environmentId === expected[index]?.environmentId,
+      )
+    );
+  }
+  if (asked.type === 'secrets' && step.type === 'secrets') {
+    const expected = asked.items;
+    return (
+      step.items.length === expected.length &&
+      step.items.every((returned, index) => {
+        const want = expected[index];
+        if (want === undefined) return false;
+        if (
+          returned.item !== index ||
+          returned.op !== want.op ||
+          returned.environmentId !== want.environmentId
+        ) {
+          return false;
+        }
+        if (want.storedName !== undefined && returned.name !== want.storedName) return false;
+        if (
+          want.version !== undefined &&
+          (returned.op !== 'rollback' || returned.version !== want.version)
+        ) {
+          return false;
+        }
+        return true;
+      })
+    );
+  }
+  return false;
+};
+
 /**
  * The store's answer about `kept`, refused unless it is that ask: the same id, and the same steps
- * in the same order, each of the same type and making or changing the same key. Files here are
- * found by those ids, so an answer about another ask could hand out or remove what is not its own.
+ * in the same order, each of the same type, making or changing the same key, and carrying the same
+ * items. Files here are found by those ids, so an answer about another ask could hand out or
+ * remove what is not its own.
  */
 export const checkAnswer = (kept: KeptAsk, ask: Ask) => {
   const isSame =
@@ -121,8 +231,10 @@ export const checkAnswer = (kept: KeptAsk, ask: Ask) => {
     ask.steps.every((step, index) => {
       const asked = kept.steps[index]?.asked;
       if (asked === undefined || asked.type !== step.type || step.index !== index) return false;
-      if (asked.type !== 'access' && asked.type !== 'change') return true;
-      return keyOf(step) === asked.keyId;
+      if ((asked.type === 'access' || asked.type === 'change') && keyOf(step) !== asked.keyId) {
+        return false;
+      }
+      return hasSameItems(asked, step);
     });
   return isSame
     ? Effect.succeed(ask)

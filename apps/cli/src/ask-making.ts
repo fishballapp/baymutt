@@ -222,12 +222,16 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
     const reason = step.reason === undefined ? {} : { reason: step.reason };
     switch (step.type) {
       case 'environments': {
-        const items = yield* Effect.forEach(
+        const resolved = yield* Effect.forEach(
           step.items,
           Effect.fnUntraced(function* ({ op, environment }, position) {
             const at = `${path}.items[${position}].environment`;
             if (op === 'delete') {
-              return { op, environmentId: yield* environmentOf(environment, at) };
+              const environmentId = yield* environmentOf(environment, at);
+              return {
+                item: { op, environmentId },
+                asked: { op, environmentId, environment },
+              };
             }
             if (op === 'restore') {
               const inBin = binned.find(({ address }) => address === environment);
@@ -237,7 +241,10 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
                   'notFound',
                 );
               }
-              return { op, environmentId: inBin.id };
+              return {
+                item: { op, environmentId: inBin.id },
+                asked: { op, environmentId: inBin.id, environment },
+              };
             }
             if (live(environment) !== undefined || brought.has(environment)) {
               return yield* usage(`${at}: ${environment} already exists.`, 'conflict');
@@ -246,29 +253,41 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
             const sealed = yield* crypto_(() =>
               sealName(namesKey, { scopeId: org.id, name: nameOf(environment) }),
             );
-            return { op, environmentId, ...sealed };
+            return {
+              item: { op, environmentId, ...sealed },
+              asked: { op, environmentId, environment },
+            };
           }),
           { concurrency: 1 },
         );
         // Only later steps name what this one brings.
-        for (const [position, item] of items.entries()) {
-          const environment = step.items[position]?.environment;
-          if (environment !== undefined && item.op !== 'delete') {
-            brought.set(environment, item.environmentId);
-          }
+        for (const { asked } of resolved) {
+          if (asked.op !== 'delete') brought.set(asked.environment, asked.environmentId);
         }
         return {
-          step: { type: step.type, ...reason, items: nonEmpty(items) } satisfies NewStep,
-          asked: { type: step.type } satisfies AskedStep,
+          step: {
+            type: step.type,
+            ...reason,
+            items: nonEmpty(resolved.map(({ item }) => item)),
+          } satisfies NewStep,
+          asked: {
+            type: step.type,
+            items: resolved.map(({ asked }) => asked),
+          } satisfies AskedStep,
           key: null,
         };
       }
       case 'access': {
-        const read = yield* Effect.forEach(
+        const readEntries = yield* Effect.forEach(
           step.read,
-          (address, position) => environmentOf(address, `${path}.read[${position}]`),
+          (environment, position) =>
+            Effect.map(environmentOf(environment, `${path}.read[${position}]`), environmentId => ({
+              environmentId,
+              environment,
+            })),
           { concurrency: 1 },
         );
+        const read = readEntries.map(({ environmentId }) => environmentId);
         const command = step.command ?? null;
         if (command !== null) yield* checkCommand(command, path);
         const end = yield* endOf(step.expires, command === null ? HOUR_MS : 'never', path);
@@ -298,7 +317,12 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
             end,
             read: nonEmpty(read),
           } satisfies NewStep,
-          asked: { type: step.type, keyId: made.credentialId, read } satisfies AskedStep,
+          asked: {
+            type: step.type,
+            keyId: made.credentialId,
+            read,
+            items: readEntries,
+          } satisfies AskedStep,
           key: { id: made.credentialId, token: Redacted.make(token), command } satisfies NewKey,
         };
       }
@@ -306,11 +330,21 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
         const resolve = (field: 'read' | 'giveBack') =>
           Effect.forEach(
             step[field] ?? [],
-            (address, position) => environmentOf(address, `${path}.${field}[${position}]`),
+            (environment, position) =>
+              Effect.map(
+                environmentOf(environment, `${path}.${field}[${position}]`),
+                environmentId => ({
+                  op: field === 'read' ? ('read' as const) : ('give-back' as const),
+                  environmentId,
+                  environment,
+                }),
+              ),
             { concurrency: 1 },
           );
-        const read = yield* resolve('read');
-        const giveBack = yield* resolve('giveBack');
+        const readEntries = yield* resolve('read');
+        const giveBackEntries = yield* resolve('giveBack');
+        const read = readEntries.map(({ environmentId }) => environmentId);
+        const giveBack = giveBackEntries.map(({ environmentId }) => environmentId);
         const end = yield* endOf(step.expires, 'keep', path);
         return {
           step: {
@@ -327,20 +361,41 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
             read,
             giveBack,
             asksNewEnd: end !== 'keep',
+            items: [...readEntries, ...giveBackEntries],
           } satisfies AskedStep,
           key: null,
         };
       }
       case 'secrets': {
-        const items = yield* Effect.forEach(
+        const resolved = yield* Effect.forEach(
           step.items,
           (item, position) =>
-            secretItem(item, { stepIndex: index, path: `${path}.items[${position}]` }),
+            Effect.map(
+              secretItem(item, { stepIndex: index, path: `${path}.items[${position}]` }),
+              prepared => ({
+                item: prepared,
+                asked: {
+                  op: item.op,
+                  environmentId: prepared.environmentId,
+                  environment: item.environment,
+                  name: item.name,
+                  storedName: prepared.name,
+                  ...(item.op === 'rollback' && { version: item.version }),
+                },
+              }),
+            ),
           { concurrency: 1 },
         );
         return {
-          step: { type: step.type, ...reason, items: nonEmpty(items) } satisfies NewStep,
-          asked: { type: step.type } satisfies AskedStep,
+          step: {
+            type: step.type,
+            ...reason,
+            items: nonEmpty(resolved.map(({ item }) => item)),
+          } satisfies NewStep,
+          asked: {
+            type: step.type,
+            items: resolved.map(({ asked }) => asked),
+          } satisfies AskedStep,
           key: null,
         };
       }

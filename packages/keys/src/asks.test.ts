@@ -11,9 +11,11 @@ import {
   MAX_HINT_BYTES,
   MAX_NOTE_BYTES,
   openHint,
+  openItemNote,
   openNote,
   openProposedValue,
   sealHint,
+  sealItemNote,
   sealNote,
   sealProposedValue,
 } from './index.ts';
@@ -25,6 +27,14 @@ const SLOT = {
   name: 'STRIPE_SECRET_KEY',
 };
 const STEP = { askId: 'ask-1', stepIndex: 2, decision: 'rejected' } as const;
+const ENV_ITEM = {
+  askId: 'ask-1',
+  stepIndex: 2,
+  itemIndex: 1,
+  decision: 'approved',
+  environmentId: 'environment-1',
+} as const;
+const SECRET_ITEM = { ...ENV_ITEM, name: 'STRIPE_SECRET_KEY' } as const;
 
 /** The longest base64 text `base64(maxBytes)` in `@baymutt/api` takes. */
 const base64Bound = (maxBytes: number) => Math.ceil(maxBytes / 3) * 4;
@@ -370,5 +380,173 @@ describe('a hint', () => {
       what: 'the hint',
     });
     expect(new TextDecoder().decode(pinned)).toBe('a hint');
+  });
+});
+
+describe('an item note', () => {
+  const sealOne = (
+    { account, login }: Awaited<ReturnType<typeof setUp>>,
+    note = 'Not using Stripe in staging.',
+    item: Parameters<typeof sealItemNote>[0]['item'] = SECRET_ITEM,
+  ) => sealItemNote({ accountKey: account.key, loginPublicKey: login.publicKey, item, note });
+
+  it('opens for the login to what the owner wrote', async () => {
+    const parties = await setUp();
+    const note = 'Not using Stripe in staging ✓';
+    const ciphertext = await sealOne(parties, note);
+
+    expect(
+      await openItemNote({
+        loginKey: parties.login.key,
+        accountPublicKey: parties.account.publicKey,
+        item: SECRET_ITEM,
+        ciphertext,
+      }),
+    ).toBe(note);
+  });
+
+  it('is refused unless the account key the login pinned sealed it: the store cannot write one', async () => {
+    const { account, login, stranger } = await setUp();
+    const forged = await sealItemNote({
+      accountKey: stranger.key,
+      loginPublicKey: login.publicKey,
+      item: SECRET_ITEM,
+      note: 'Forged reason.',
+    });
+
+    await expect(
+      openItemNote({
+        loginKey: login.key,
+        accountPublicKey: account.publicKey,
+        item: SECRET_ITEM,
+        ciphertext: forged,
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('is bound to its ask, step, item position, step decision, environment and secret name', async () => {
+    const parties = await setUp();
+    const ciphertext = await sealOne(parties, 'a reason', SECRET_ITEM);
+
+    for (const item of [
+      { ...SECRET_ITEM, askId: 'ask-2' },
+      { ...SECRET_ITEM, stepIndex: 3 },
+      { ...SECRET_ITEM, itemIndex: 0 },
+      { ...SECRET_ITEM, decision: 'rejected' as const },
+      { ...SECRET_ITEM, environmentId: 'environment-2' },
+      { ...SECRET_ITEM, name: 'ANALYTICS_KEY' },
+      ENV_ITEM,
+    ]) {
+      await expect(
+        openItemNote({
+          loginKey: parties.login.key,
+          accountPublicKey: parties.account.publicKey,
+          item,
+          ciphertext,
+        }),
+      ).rejects.toMatchObject({ code: 'unreadable' });
+    }
+  });
+
+  it('cannot be opened as a step note, proposed value or hint, nor any of them as an item note', async () => {
+    const parties = await setUp();
+    const { account, login } = parties;
+    const itemNote = await sealOne(parties, 'skipped');
+    const stepNote = await sealNote({
+      accountKey: account.key,
+      loginPublicKey: login.publicKey,
+      step: STEP,
+      note: 'a step note',
+    });
+    const proposed = await sealProposedValue({
+      loginKey: login.key,
+      accountPublicKey: account.publicKey,
+      slot: SLOT,
+      value: 'a value',
+    });
+    const hint = await sealHint({
+      loginKey: login.key,
+      accountPublicKey: account.publicKey,
+      slot: SLOT,
+      hint: 'a hint',
+    });
+    const asItemNote = (ciphertext: string) =>
+      openItemNote({
+        loginKey: login.key,
+        accountPublicKey: account.publicKey,
+        item: SECRET_ITEM,
+        ciphertext,
+      });
+
+    await expect(
+      openNote({
+        loginKey: login.key,
+        accountPublicKey: account.publicKey,
+        step: {
+          askId: SECRET_ITEM.askId,
+          stepIndex: SECRET_ITEM.stepIndex,
+          decision: SECRET_ITEM.decision,
+        },
+        ciphertext: itemNote,
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+    await expect(
+      openProposedValue({
+        accountKey: account.key,
+        loginPublicKey: login.publicKey,
+        slot: SLOT,
+        ciphertext: itemNote,
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+    await expect(
+      openHint({
+        accountKey: account.key,
+        loginPublicKey: login.publicKey,
+        slot: SLOT,
+        ciphertext: itemNote,
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+    await expect(asItemNote(stepNote)).rejects.toMatchObject({ code: 'unreadable' });
+    await expect(asItemNote(proposed)).rejects.toMatchObject({ code: 'unreadable' });
+    await expect(asItemNote(hint)).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('takes up to 2048 bytes of UTF-8, which seals within the API’s bound, and refuses more before sealing', async () => {
+    const parties = await setUp();
+
+    expect((await sealOne(parties, 'x'.repeat(2048))).length).toBeLessThanOrEqual(
+      base64Bound(2048 + 60),
+    );
+    await expect(sealOne(parties, '✓'.repeat(683))).rejects.toMatchObject({ code: 'malformed' });
+    await expect(sealOne(parties, 'x'.repeat(2049))).rejects.toMatchObject({ code: 'malformed' });
+  });
+
+  // The label and binding, pinned: changing either strands every item reason already written.
+  it('is sealed under `baymutt-decision-item-note`, bound to [askId, stepIndex, itemIndex, decision, environmentId, name?]', async () => {
+    const parties = await setUp();
+    const secretBox = await sealOne(parties, 'a secret reason', SECRET_ITEM);
+    const envBox = await sealOne(parties, 'an env reason', ENV_ITEM);
+
+    const pinnedSecret = await openVouched({
+      recipient: parties.login.key,
+      sender: decodePublicKey(parties.account.publicKey, 'the account'),
+      info: 'baymutt-decision-item-note',
+      aad: utf8(
+        JSON.stringify(['ask-1', '2', '1', 'approved', 'environment-1', 'STRIPE_SECRET_KEY']),
+      ),
+      box: fromBase64(secretBox, 'the item reason'),
+      what: 'the item reason',
+    });
+    expect(new TextDecoder().decode(pinnedSecret)).toBe('a secret reason');
+
+    const pinnedEnv = await openVouched({
+      recipient: parties.login.key,
+      sender: decodePublicKey(parties.account.publicKey, 'the account'),
+      info: 'baymutt-decision-item-note',
+      aad: utf8(JSON.stringify(['ask-1', '2', '1', 'approved', 'environment-1'])),
+      box: fromBase64(envBox, 'the item reason'),
+      what: 'the item reason',
+    });
+    expect(new TextDecoder().decode(pinnedEnv)).toBe('an env reason');
   });
 });
