@@ -15,14 +15,23 @@ import * as References from 'effect/References';
 /** Rows as an older deployment left them: `seed` runs just before the migration named `before`. */
 export type LegacyRows = { readonly before: string; readonly seed: (sqlite: DatabaseSync) => void };
 
-const D1_MAX_BOUND_PARAMETERS = 100;
+/**
+ * Cloudflare D1's SQLite query limits that `node:sqlite` leaves far higher by default (500
+ * compound SELECT terms, 1 GB SQL, 32 766 bound parameters). Enforced natively via SQLite's
+ * `sqlite3_limit` so tests catch prod-only breaks across `prepare`, `batch`, `exec`, and migrations.
+ */
+const D1_SQLITE_LIMITS = {
+  compoundSelect: 5,
+  sqlLength: 100_000,
+  variableNumber: 100,
+} as const;
 
 /**
  * A `D1Database` over `node:sqlite` with every migration in `migrationsDir` applied — with foreign
  * keys enforced, as D1 applies them — plus the raw handle for seeding and asserting. `batch` is
- * transactional like D1's, and returns each statement's rows (RETURNING), and a statement over D1's
- * 100 bound parameters fails as it does on D1. `legacy` seeds rows partway, to test a migration's
- * conversion of them.
+ * transactional like D1's, returns each statement's rows (RETURNING), and enforces D1's query
+ * limits that `node:sqlite` allows (100 bound parameters, 5 compound SELECT terms, 100 KB SQL).
+ * `legacy` seeds rows partway, to test a migration's conversion of them.
  *
  * `beforeStatement` stages a race deterministically: `interleave` runs once, just before the next
  * statement whose SQL matches `pattern` — a concurrent request's write landing between this request's
@@ -42,7 +51,7 @@ export const createTestD1 = ({
   beforeStatement: (pattern: RegExp, interleave: () => void) => void;
   afterBatch: (pattern: RegExp, act: () => void) => void;
 } => {
-  const sqlite = new DatabaseSync(':memory:');
+  const sqlite = new DatabaseSync(':memory:', { limits: D1_SQLITE_LIMITS });
   // D1 enforces foreign keys; node:sqlite does not by default.
   sqlite.exec('PRAGMA foreign_keys = ON');
   for (const name of readdirSync(migrationsDir)
@@ -72,18 +81,10 @@ export const createTestD1 = ({
   const totalChanges = (): number =>
     Number(sqlite.prepare('SELECT total_changes() AS c').get()?.c ?? 0);
 
-  // D1 refuses a statement with more than 100 bound parameters; node:sqlite would take 32766.
-  const refuseOverD1Limit = (params: SQLInputValue[]): void => {
-    if (params.length > D1_MAX_BOUND_PARAMETERS) {
-      throw new Error(`D1_ERROR: too many SQL variables (${params.length}): SQLITE_ERROR`);
-    }
-  };
-
   const bound = (sql: string, params: SQLInputValue[]) => ({
     sql,
     /** The statement, run now: what a batch runs, so nothing reaches the connection mid-batch. */
     allNow() {
-      refuseOverD1Limit(params);
       interleaveBefore(sql);
       const before = totalChanges();
       const results = sqlite.prepare(sql).all(...params);
@@ -93,14 +94,12 @@ export const createTestD1 = ({
       return this.allNow();
     },
     async first() {
-      refuseOverD1Limit(params);
       return sqlite.prepare(sql).get(...params) ?? null;
     },
     async run() {
       return this.allNow();
     },
     async raw() {
-      refuseOverD1Limit(params);
       interleaveBefore(sql);
       return sqlite
         .prepare(sql)
