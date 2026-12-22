@@ -142,6 +142,24 @@ const source = Schema.Union([SOURCES.file, SOURCES.env, SOURCES.dotenv]).annotat
 });
 export type ValueSource = typeof source.Type;
 
+const secretSource = Schema.Struct({
+  environment: address.annotate({
+    description: 'The environment to read the secret from, in the same org.',
+  }),
+  name: Schema.optionalKey(
+    SecretNameSchema.annotate({
+      description: 'The secret to read from that environment. Omitted, the item’s `name`.',
+    }),
+  ),
+}).annotate({ identifier: 'SecretSource' });
+
+const overwrite = Schema.optionalKey(
+  Schema.Boolean.annotate({
+    description:
+      'Must be `true` if and only if the destination secret already exists; omit (or `false`) to create a new secret.',
+  }),
+);
+
 const setItem = Schema.Struct({
   op: Schema.Literal('set'),
   ...slot,
@@ -157,6 +175,26 @@ const slotItem = Schema.Struct({
   }),
   ...slot,
 }).annotate({ identifier: 'SlotItem' });
+const copyItem = Schema.Struct({
+  op: Schema.Literal('copy'),
+  ...slot,
+  from: secretSource,
+  overwrite,
+}).annotate({
+  identifier: 'CopyItem',
+  description:
+    'Copy a secret’s current value from another secret in the same org; the source stays as it is.',
+});
+const moveItem = Schema.Struct({
+  op: Schema.Literal('move'),
+  ...slot,
+  from: secretSource,
+  overwrite,
+}).annotate({
+  identifier: 'MoveItem',
+  description:
+    'Move a secret’s current value from another secret in the same org, sending the source to the bin for 30 days.',
+});
 const ITEMS = {
   set: setItem,
   paste: Schema.Struct({
@@ -184,18 +222,20 @@ const ITEMS = {
     identifier: 'RollbackItem',
     description: 'Roll the secret back to an earlier version.',
   }),
+  copy: copyItem,
+  move: moveItem,
 } as const;
 
 const secretsStep = Schema.Struct({
   type: Schema.Literal('secrets'),
   ...step,
   items: manyOf(
-    Schema.Union([ITEMS.set, ITEMS.paste, ITEMS.generate, ITEMS.rollback]),
+    Schema.Union([ITEMS.set, ITEMS.paste, ITEMS.generate, ITEMS.rollback, ITEMS.copy, ITEMS.move]),
     'What to do with each secret, one item per secret.',
   ),
 }).annotate({
   identifier: 'SecretsStep',
-  description: 'Set, paste, generate, delete, restore or roll back secrets.',
+  description: 'Set, paste, generate, copy, move, delete, restore or roll back secrets.',
 });
 
 const STEPS = {
@@ -214,7 +254,7 @@ export const AskDocumentSchema = Schema.Struct({
     .check(Schema.isMaxLength(MAX_ASK_STEPS))
     .annotate({ description: 'The steps, in the order they are to happen.' }),
 }).annotate({
-  description: `What \`baymutt ask\` sends: a reason and ordered steps. What this schema cannot say: an ask is for one org, the first segment of every environment it names. A step names each environment once, and in a \`secrets\` step each secret once. An ask names at most ${MAX_ASK_ITEMS} environments and secrets across its steps. A \`change\` step asks for at least one of \`read\`, \`giveBack\` and \`expires\`. A \`set\` item’s \`from\` is exactly one of \`file\`, \`env\` or \`dotenv\`. An ask never holds a value: a \`set\` names where the value is on the computer that sends the ask, and a \`paste\` leaves it to the owner. \`expires\` on an \`access\` step defaults to 1h, or to no end with a \`command\`; on a \`change\` step, omitted keeps the key’s end. A step may name an environment an earlier step creates or restores.`,
+  description: `What \`baymutt ask\` sends: a reason and ordered steps. What this schema cannot say: an ask is for one org, the first segment of every environment it names (including \`from.environment\` on \`copy\` and \`move\`). A step names each environment once, and in a \`secrets\` step each secret once. An ask names at most ${MAX_ASK_ITEMS} environments and secrets across its steps. A \`change\` step asks for at least one of \`read\`, \`giveBack\` and \`expires\`. A \`set\` item’s \`from\` is exactly one of \`file\`, \`env\` or \`dotenv\`. A \`copy\` or \`move\` item cannot target itself, cannot read a secret another item in the same step changes (send a second ask once this one is approved), and a step moves each source secret at most once; \`overwrite\` must be \`true\` if and only if the destination secret already exists live. An ask never holds a value: a \`set\` names where the value is on the computer that sends the ask, and a \`paste\` leaves it to the owner. \`expires\` on an \`access\` step defaults to 1h, or to no end with a \`command\`; on a \`change\` step, omitted keeps the key’s end. A step may name an environment an earlier step creates or restores (a \`copy\` or \`move\` source environment cannot be created in an earlier step).`,
 });
 export type AskDocument = typeof AskDocumentSchema.Type;
 export type AskDocumentStep = AskDocument['steps'][number];
@@ -459,7 +499,32 @@ export const decodeAskDocument = (text: string) =>
         `An ask names up to ${MAX_ASK_ITEMS} things across its steps, and this one names ${named.length}. Ask for the rest in another ask.`,
       );
     }
-    const [first, ...rest] = named;
+    const addressed = ask.steps.flatMap((each, stepIndex) => {
+      const entries = namedBy(each).map(entry => ({
+        address: entry.address,
+        path: ['steps', stepIndex, ...entry.path] as ReadonlyArray<PropertyKey>,
+      }));
+      if (each.type !== 'secrets') return entries;
+      const sources = each.items.flatMap((item, itemIndex) =>
+        item.op === 'copy' || item.op === 'move'
+          ? [
+              {
+                address: item.from.environment,
+                path: [
+                  'steps',
+                  stepIndex,
+                  'items',
+                  itemIndex,
+                  'from',
+                  'environment',
+                ] as ReadonlyArray<PropertyKey>,
+              },
+            ]
+          : [],
+      );
+      return [...entries, ...sources];
+    });
+    const [first, ...rest] = addressed;
     // An ask that names no environment (a new end for a key) is in the org of the key it changes.
     if (first === undefined) return { ask, orgSlug: null };
     const orgSlug = orgOf(first.address);
@@ -478,6 +543,35 @@ export const decodeAskDocument = (text: string) =>
       return yield* Result.fail(
         `${pathOf(repeated.path)}: this step already names ${repeated.repeatKey}. A step names each ${repeated.isSecret ? 'secret' : 'environment'} once.`,
       );
+    }
+    for (const [stepIndex, each] of ask.steps.entries()) {
+      if (each.type !== 'secrets') continue;
+      const targets = new Set(each.items.map(item => `${item.environment}\0${item.name}`));
+      const movedSources = new Set<string>();
+      for (const [itemIndex, item] of each.items.entries()) {
+        if (item.op !== 'copy' && item.op !== 'move') continue;
+        const itemPath = pathOf(['steps', stepIndex, 'items', itemIndex]);
+        const sourceName = item.from.name ?? item.name;
+        if (item.from.environment === item.environment && sourceName === item.name) {
+          return yield* Result.fail(
+            `${itemPath}: cannot ${item.op} ${item.name} in ${item.environment} onto itself.`,
+          );
+        }
+        const sourceKey = `${item.from.environment}\0${sourceName}`;
+        if (targets.has(sourceKey)) {
+          return yield* Result.fail(
+            `${itemPath}: cannot ${item.op} from ${sourceName} in ${item.from.environment}: another item in this step changes it. Send a second ask once this one is approved.`,
+          );
+        }
+        if (item.op === 'move') {
+          if (movedSources.has(sourceKey)) {
+            return yield* Result.fail(
+              `${itemPath}: this step already moves ${sourceName} in ${item.from.environment}. Use \`copy\` for the other destinations.`,
+            );
+          }
+          movedSources.add(sourceKey);
+        }
+      }
     }
     return { ask, orgSlug };
   });

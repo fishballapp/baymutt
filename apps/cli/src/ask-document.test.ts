@@ -54,6 +54,19 @@ const cleanUp = {
         { op: 'delete', environment: 'fishball/ci/production', name: 'OLD' },
         { op: 'restore', environment: 'fishball/ci/production', name: 'LEGACY' },
         { op: 'generate', environment: 'fishball/ci/production', name: 'SESSION_SECRET' },
+        {
+          op: 'copy',
+          environment: 'fishball/ci/production',
+          name: 'SMTP_PASSWORD',
+          from: { environment: 'fishball/staging' },
+        },
+        {
+          op: 'move',
+          environment: 'fishball/ci/production',
+          name: 'NEW_WEBHOOK_SECRET',
+          from: { environment: 'fishball/staging', name: 'OLD_WEBHOOK_SECRET' },
+          overwrite: true,
+        },
       ],
     },
     { type: 'environments', items: [{ op: 'delete', environment: 'fishball/scratch' }] },
@@ -86,6 +99,25 @@ describe('AskDocumentSchema', () => {
     [
       'a field of another op',
       one({ type: 'secrets', items: [{ op: 'delete', ...slot, version: 3 }] }),
+    ],
+    ['a copy with no from', one({ type: 'secrets', items: [{ op: 'copy', ...slot }] })],
+    [
+      'a copy with a file source instead of an environment',
+      one({ type: 'secrets', items: [{ op: 'copy', ...slot, from: { file: 'a.txt' } }] }),
+    ],
+    [
+      'a move with a non-boolean overwrite',
+      one({
+        type: 'secrets',
+        items: [{ op: 'move', ...slot, from: { environment: 'fishball/y' }, overwrite: 'yes' }],
+      }),
+    ],
+    [
+      'overwrite on a set item',
+      one({
+        type: 'secrets',
+        items: [{ op: 'set', ...slot, from: { env: 'A' }, overwrite: true }],
+      }),
     ],
     ['a step with no items', one({ type: 'environments', items: [] })],
   ])('refuses %s', (_, ask) => {
@@ -135,7 +167,115 @@ describe('decodeAskDocument', () => {
     [
       'an op of no kind',
       one({ type: 'secrets', items: [{ op: 'write', ...slot }] }),
-      'steps[0].items[0].op: expected "set", "paste", "generate", "delete", "restore" or "rollback".',
+      'steps[0].items[0].op: expected "set", "paste", "generate", "delete", "restore", "rollback", "copy" or "move".',
+    ],
+    [
+      'a copy with a file source instead of a secret source',
+      one({ type: 'secrets', items: [{ op: 'copy', ...slot, from: { file: 'a.txt' } }] }),
+      'steps[0].items[0].from',
+    ],
+    [
+      'a move with an invalid source address',
+      one({ type: 'secrets', items: [{ op: 'move', ...slot, from: { environment: 'bad' } }] }),
+      'steps[0].items[0].from.environment:',
+    ],
+    [
+      'a cross-org copy source',
+      one({
+        type: 'secrets',
+        items: [{ op: 'copy', ...slot, from: { environment: 'acme/y' } }],
+      }),
+      'steps[0].items[0].from.environment: an ask is for one org, and this one names fishball and acme.',
+    ],
+    [
+      'a self copy with omitted source name',
+      one({
+        type: 'secrets',
+        items: [{ op: 'copy', ...slot, from: { environment: 'fishball/x' } }],
+      }),
+      'steps[0].items[0]: cannot copy A in fishball/x onto itself.',
+    ],
+    [
+      'a self move with matching source name',
+      one({
+        type: 'secrets',
+        items: [{ op: 'move', ...slot, from: { environment: 'fishball/x', name: 'A' } }],
+      }),
+      'steps[0].items[0]: cannot move A in fishball/x onto itself.',
+    ],
+    [
+      'a copy reading a secret modified earlier in the same step',
+      one({
+        type: 'secrets',
+        items: [
+          { op: 'generate', environment: 'fishball/src', name: 'A' },
+          {
+            op: 'copy',
+            environment: 'fishball/dst',
+            name: 'A',
+            from: { environment: 'fishball/src' },
+          },
+        ],
+      }),
+      'steps[0].items[1]: cannot copy from A in fishball/src: another item in this step changes it. Send a second ask once this one is approved.',
+    ],
+    [
+      'a move reading a secret deleted later in the same step',
+      one({
+        type: 'secrets',
+        items: [
+          {
+            op: 'move',
+            environment: 'fishball/dst',
+            name: 'A',
+            from: { environment: 'fishball/src' },
+          },
+          { op: 'delete', environment: 'fishball/src', name: 'A' },
+        ],
+      }),
+      'steps[0].items[0]: cannot move from A in fishball/src: another item in this step changes it. Send a second ask once this one is approved.',
+    ],
+    [
+      'chained copy within one step',
+      one({
+        type: 'secrets',
+        items: [
+          {
+            op: 'copy',
+            environment: 'fishball/mid',
+            name: 'A',
+            from: { environment: 'fishball/src' },
+          },
+          {
+            op: 'copy',
+            environment: 'fishball/dst',
+            name: 'A',
+            from: { environment: 'fishball/mid' },
+          },
+        ],
+      }),
+      'steps[0].items[1]: cannot copy from A in fishball/mid: another item in this step changes it. Send a second ask once this one is approved.',
+    ],
+    [
+      'two moves from the same source in one step',
+      one({
+        type: 'secrets',
+        items: [
+          {
+            op: 'move',
+            environment: 'fishball/dst1',
+            name: 'A',
+            from: { environment: 'fishball/src' },
+          },
+          {
+            op: 'move',
+            environment: 'fishball/dst2',
+            name: 'A',
+            from: { environment: 'fishball/src' },
+          },
+        ],
+      }),
+      'steps[0].items[1]: this step already moves A in fishball/src. Use `copy` for the other destinations.',
     ],
     [
       'more items than a step takes',
@@ -189,5 +329,88 @@ describe('decodeAskDocument', () => {
     expect(decodeAskDocument('{"reason": ')).toEqual(
       Result.fail('The ask is not JSON. Write it as one JSON object: {"reason": …, "steps": […]}.'),
     );
+  });
+
+  it('accepts same-env rename, fan-out copy + copy, and fan-out copy + move from one source', () => {
+    const sameEnvRename = one({
+      type: 'secrets',
+      items: [
+        {
+          op: 'move',
+          environment: 'fishball/x',
+          name: 'NEW_A',
+          from: { environment: 'fishball/x', name: 'OLD_A' },
+          overwrite: false,
+        },
+      ],
+    });
+    expect(decodeAskDocument(JSON.stringify(sameEnvRename))).toEqual(
+      Result.succeed({ ask: sameEnvRename, orgSlug: 'fishball' }),
+    );
+
+    const fanOutCopy = one({
+      type: 'secrets',
+      items: [
+        {
+          op: 'copy',
+          environment: 'fishball/dst1',
+          name: 'A',
+          from: { environment: 'fishball/src' },
+        },
+        {
+          op: 'copy',
+          environment: 'fishball/dst2',
+          name: 'B',
+          from: { environment: 'fishball/src', name: 'A' },
+        },
+      ],
+    });
+    expect(decodeAskDocument(JSON.stringify(fanOutCopy))).toEqual(
+      Result.succeed({ ask: fanOutCopy, orgSlug: 'fishball' }),
+    );
+
+    const fanOutCopyAndMove = one({
+      type: 'secrets',
+      items: [
+        {
+          op: 'copy',
+          environment: 'fishball/dst1',
+          name: 'A',
+          from: { environment: 'fishball/src' },
+        },
+        {
+          op: 'move',
+          environment: 'fishball/dst2',
+          name: 'A',
+          from: { environment: 'fishball/src' },
+        },
+      ],
+    });
+    expect(decodeAskDocument(JSON.stringify(fanOutCopyAndMove))).toEqual(
+      Result.succeed({ ask: fanOutCopyAndMove, orgSlug: 'fishball' }),
+    );
+  });
+
+  it('counts each copy or move item once against the 200-item ask limit', () => {
+    const makeStep = (prefix: string, count: number) => ({
+      type: 'secrets',
+      items: Array.from({ length: count }, (_, index) => ({
+        op: 'copy',
+        environment: 'fishball/dst',
+        name: `${prefix}_${index}`,
+        from: { environment: 'fishball/src', name: `SRC_${prefix}_${index}` },
+      })),
+    });
+    const atLimit = {
+      reason: 'copy 200 secrets',
+      steps: [makeStep('A', 50), makeStep('B', 50), makeStep('C', 50), makeStep('D', 50)],
+    };
+    expect(Result.isSuccess(decodeAskDocument(JSON.stringify(atLimit)))).toBe(true);
+    const overLimit = {
+      reason: 'copy 201 secrets',
+      steps: [...atLimit.steps, makeStep('E', 1)],
+    };
+    expect(refusal(overLimit)).toContain('up to 200');
+    expect(refusal(overLimit)).toContain('201');
   });
 });

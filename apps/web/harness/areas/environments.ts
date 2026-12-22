@@ -1,6 +1,16 @@
 // The environments and secrets area's steps, and the moves other areas' steps make on its pages.
 import type { Page } from '@playwright/test';
-import { check, DESKTOP, LONG_VALUE, PHONE, type Run, sendAsk, shooter, WEB } from '../support.ts';
+import {
+  check,
+  DESKTOP,
+  LONG_VALUE,
+  PHONE,
+  pick,
+  type Run,
+  sendAsk,
+  shooter,
+  WEB,
+} from '../support.ts';
 
 const { shoot, shootPhone } = shooter('environments');
 
@@ -166,7 +176,9 @@ export const environmentPage = async ({
   await page.getByText('STRIPE_SECRET_KEY').waitFor();
   await addSecret(page, 'OLD_TOKEN', 'old-value');
   await page.locator('li.just-written').waitFor({ state: 'detached' });
-  await page.getByRole('button', { name: 'OLD_TOKEN: replace, history, delete' }).click();
+  await page
+    .getByRole('button', { name: 'OLD_TOKEN: replace, copy or move, history, delete' })
+    .click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Delete secret' }).click();
   await secretRow(page, 'OLD_TOKEN').waitFor({ state: 'detached' });
@@ -189,15 +201,86 @@ export const environmentPage = async ({
       (await page.locator('li.row-reach .access').getByText('write').count()) === 0,
   );
   await shoot(page, '10-environment');
+
+  // Dashboard Copy or move: refuse overwrite by default, copy with rename, and move across envs.
+  await addSecret(page, 'TRANSFER_SRC', 'transfer-made-up-value');
+  await page.locator('li.just-written').waitFor({ state: 'detached' });
   await page
-    .getByRole('button', { name: /: replace, history, delete$/ })
+    .getByRole('button', { name: 'TRANSFER_SRC: replace, copy or move, history, delete' })
+    .click();
+  await page.getByRole('menuitem', { name: 'Copy or move' }).click();
+  const copyForm = page.getByRole('form', { name: 'Copy or move TRANSFER_SRC' });
+  await copyForm.waitFor();
+  check(
+    'Copy or move disables submit on the same slot and hides Add a secret while open',
+    (await copyForm.getByRole('button', { name: 'Copy secret' }).isDisabled()) &&
+      (await page.getByRole('button', { name: 'Add a secret' }).count()) === 0,
+  );
+  await shoot(page, '10a-secret-copy-move');
+  await copyForm.getByLabel('Destination name').fill('STRIPE_SECRET_KEY');
+  const overwriteCheck = copyForm.getByRole('checkbox', {
+    name: /Overwrite existing STRIPE_SECRET_KEY in acme\/app\/production/,
+  });
+  await overwriteCheck.waitFor();
+  check(
+    'targeting an existing live secret requires explicit overwrite confirmation',
+    await copyForm.getByRole('button', { name: 'Copy secret' }).isDisabled(),
+  );
+  await shoot(page, '10a2-secret-copy-overwrite');
+  await copyForm.getByLabel('Destination name').fill('TRANSFER_COPY');
+  await overwriteCheck.waitFor({ state: 'detached' });
+  await copyForm.getByRole('button', { name: 'Copy secret' }).click();
+  await secretRow(page, 'TRANSFER_COPY').waitFor();
+  await page.locator('li.just-written').waitFor({ state: 'detached' });
+  const copyRow = secretRow(page, 'TRANSFER_COPY');
+  await copyRow.getByRole('button', { name: 'Reveal TRANSFER_COPY' }).click();
+  await copyRow.getByText('transfer-made-up-value').waitFor();
+  await copyRow.getByRole('button', { name: 'Hide TRANSFER_COPY' }).click();
+  check(
+    'dashboard copy re-seals the value under the new name and keeps the original',
+    (await secretRow(page, 'TRANSFER_SRC').count()) === 1,
+  );
+  await page
+    .getByRole('button', { name: 'TRANSFER_SRC: replace, copy or move, history, delete' })
+    .click();
+  await page.getByRole('menuitem', { name: 'Copy or move' }).click();
+  await copyForm.waitFor();
+  await pick(page, 'Action', 'Move');
+  await pick(page, 'Destination environment', 'acme/worker/partial-keep');
+  await copyForm.getByLabel('Destination name').fill('TRANSFER_MOVED');
+  await shoot(page, '10a3-secret-move');
+  await copyForm.getByRole('button', { name: 'Move secret' }).click();
+  await secretRow(page, 'TRANSFER_SRC').waitFor({ state: 'detached' });
+  const keepAfterMove = (
+    laptop.cli(['secret', 'list', 'acme/worker/partial-keep']).json?.secrets ?? []
+  ).map((secret: { name: string }) => secret.name);
+  const binAfterMove = (laptop.cli(['bin', 'list']).json?.secrets ?? []).map(
+    (secret: { name: string }) => secret.name,
+  );
+  check(
+    'dashboard move writes the destination and sends the original to the bin',
+    keepAfterMove.includes('TRANSFER_MOVED') && binAfterMove.includes('TRANSFER_SRC'),
+  );
+  // Restore TRANSFER_SRC so the Bin only holds OLD_TOKEN + acme/app/old for the Bin section.
+  const prodUrl = page.url();
+  await page.getByRole('link', { name: 'Bin' }).first().click();
+  const movedBinRow = page.getByRole('listitem').filter({ hasText: 'TRANSFER_SRC' });
+  await movedBinRow.getByRole('button', { name: 'Restore' }).click();
+  await movedBinRow.waitFor({ state: 'detached' });
+  await page.goto(prodUrl);
+  await page.getByText('STRIPE_SECRET_KEY').waitFor();
+
+  await page
+    .getByRole('button', { name: /: replace, copy or move, history, delete$/ })
     .first()
     .click();
   await page.getByRole('menuitem', { name: 'History' }).click();
   await page.getByText(/^v1$/).waitFor();
   check(
     'History opens under its row, and its menu then hides it',
-    (await page.getByRole('button', { name: /: replace, hide history, delete$/ }).count()) === 1,
+    (await page
+      .getByRole('button', { name: /: replace, copy or move, hide history, delete$/ })
+      .count()) === 1,
   );
   await shoot(page, '10b-environment-history');
   await shootPhone(page, '10c-environment-phone');

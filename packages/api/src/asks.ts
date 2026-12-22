@@ -198,6 +198,19 @@ const newSecretsStep = Schema.Struct({
         name: StoredSecretNameSchema,
         version: VersionSchema,
       }),
+      Schema.Struct({
+        /**
+         * `copy` writes the source secret's current value to the destination; `move` also sends
+         * the source to the bin for 30 days. Both happen in the owner's browser on approval.
+         */
+        op: Schema.Literals(['copy', 'move']),
+        ...newSlot,
+        sourceEnvironmentId: Schema.String,
+        sourceName: NameIndexSchema,
+        sourceSealedName: SealedNameSchema,
+        /** Must be `true` if and only if the destination secret currently exists live. */
+        overwrite: Schema.Boolean,
+      }),
     ]),
   ).check(Schema.isMaxLength(MAX_STEP_ITEMS)),
 });
@@ -363,6 +376,21 @@ export const SecretsStepSchema = Schema.Struct({
         ...askItem,
         version: VersionSchema,
       }),
+      Schema.Struct({
+        op: Schema.Literals(['copy', 'move']),
+        ...slot,
+        ...nextSlot,
+        ...askItem,
+        sourceEnvironmentId: Schema.String,
+        sourceEnvironmentName: Schema.NullOr(StoredEnvironmentNameSchema),
+        sourceEnvironmentSealedName: Schema.NullOr(SealedNameSchema),
+        sourceName: StoredSecretNameSchema,
+        sourceSealedName: Schema.NullOr(SealedNameSchema),
+        /** The source secret's current version while both source env and secret are live; null otherwise. */
+        sourceCurrentVersion: Schema.NullOr(VersionSchema),
+        /** True if and only if this item replaces an existing live secret at the destination. */
+        overwrite: Schema.Boolean,
+      }),
     ]),
   ),
 }).annotate({ identifier: 'SecretsStep' });
@@ -458,9 +486,9 @@ export const ApproveStepPayloadSchema = Schema.Union([
     type: Schema.Literal('secrets'),
     ...answer,
     /**
-     * One per `set`, `paste` and `generate` item, sealed by the owner's browser to the
-     * environment's key: the proposed value as the vault opened it, the pasted one, or a new
-     * random one.
+     * One per `set`, `paste`, `generate`, `copy` and `move` item, sealed by the owner's browser
+     * to the destination environment's key: the proposed value as the vault opened it, the pasted
+     * one, a new random one, or the source secret's current value re-sealed.
      */
     values: Schema.Array(
       Schema.Struct({
@@ -470,6 +498,8 @@ export const ApproveStepPayloadSchema = Schema.Union([
         version: VersionSchema,
         keyVersion: Schema.Int,
         ciphertext: CiphertextSchema,
+        /** For `copy` and `move`: the source secret version that was opened and re-sealed. */
+        sourceVersion: Schema.optionalKey(VersionSchema),
       }),
     ),
   }),

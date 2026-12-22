@@ -38,9 +38,9 @@ An ask is JSON: a reason, and steps in the order they are to happen, all in one 
 - A CLI login lists orgs, environments and secret names, and holds no environment. Everything else
   is asked of the owner in an ask, whose steps are of four types: `environments` (create, delete,
   restore), `access` (a new key that reads), `change` (a key this login asked for reads more,
-  gives some back, or gets a new end) and `secrets` (set, paste, generate, delete, roll back,
-  restore). `baymutt ask --help` prints a full example and the format is below; every error names
-  the path that is wrong.
+  gives some back, or gets a new end) and `secrets` (set, paste, generate, copy, move, delete,
+  roll back, restore). `baymutt ask --help` prints a full example and the format is below; every
+  error names the path that is wrong.
 - **A key only reads.** A value is written by the owner, when they approve a `secrets` step: a
   `set` names a file, an environment variable or a dotenv file here, sealed so that only the
   owner's vault opens it, never a value inline. A value only the owner can fetch is a `paste`,
@@ -126,22 +126,31 @@ A `change` step needs at least one of `read`, `giveBack` and `expires`.
 
 | `secrets` item | Required | Meaning |
 | --- | --- | --- |
-| `op` | yes | `set`, `paste`, `generate`, `delete`, `restore` or `rollback` |
+| `op` | yes | `set`, `paste`, `generate`, `copy`, `move`, `delete`, `restore` or `rollback` |
 | `environment` | yes | The secret's environment, as `<org>/<name>` |
 | `name` | yes | The secret's name: letters, digits and underscores, not starting with a digit |
-| `from` | `set` only | Where the value is on this computer: exactly one of `file` (a path), `env` (a variable) or `dotenv` (a path, with `key`) |
+| `from` | `set`, `copy`, `move` | On `set`, where the value is on this computer: exactly one of `file` (a path), `env` (a variable) or `dotenv` (a path, with `key`). On `copy` or `move`, `{ "environment": "<org>/<name>", "name"?: "<secret>" }` in the same org (`name` omitted defaults to the item's `name`) |
+| `overwrite` | no | On `copy` or `move`: must be `true` if and only if the destination secret already exists live; omit (or `false`) to create a new secret or write over one in the bin |
 | `key` | no | In `from` beside `dotenv`: the variable to take from the file. Omitted, the item's `name` |
 | `hint` | no | On `paste`: where the owner finds the value, up to 500 characters. Sealed on this computer so that only the owner's vault opens it |
 | `version` | `rollback` only | The version to roll back to. 1 or more |
 
 A value is never in an ask, not even one you were told in chat: `paste` asks the owner for it, and
-`set` reads it from where it already is. A relative path is from the current directory.
+`set` reads it from where it already is. `copy` writes an existing secret's current value to the
+destination in the owner's browser without granting you read access; `move` also sends the source
+to the bin for 30 days (use `move` in the same environment with a new `name` to rename a secret). A
+relative path is from the current directory.
 
 The rules a schema cannot state, which `ask` and `--check` refuse:
 
-- One org: the first segment of every environment an ask names is the same.
+- One org: the first segment of every environment an ask names (including `from.environment` on
+  `copy` and `move`) is the same.
 - A step names each environment once, and in a `secrets` step each secret once. A step may name
-  an environment an earlier step creates or restores.
+  an environment an earlier step creates or restores (`from.environment` on `copy` and `move`
+  cannot be created in an earlier step).
+- On `copy` and `move`: cannot target itself, cannot read a secret another item in the same step
+  changes (send a second ask once this one is approved), and a step moves each source secret at
+  most once (multiple `copy` items, or `copy` plus one `move`, from one source are allowed).
 - At most 200 environments and secrets across all the steps.
 - A `change` step asks for at least one of `read`, `giveBack` and `expires`.
 - A key lasts between one minute and ten years.

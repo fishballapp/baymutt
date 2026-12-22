@@ -22,7 +22,7 @@
       },
       {
         "name": "Secrets",
-        "actions": "Propose, paste, generate, roll back, restore, delete",
+        "actions": "Propose, paste, generate, copy, move, roll back, restore, delete",
         "detail": "The agent proposes a value from a local file, env var, or <span class=\"code\">.env</span>, never in the ask or its transcript. You paste values only you have, with a sealed hint on where to find them. Your browser seals every write; keys never write."
       },
       {

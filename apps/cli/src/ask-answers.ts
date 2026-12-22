@@ -147,6 +147,10 @@ type SkippedEntry =
       readonly name: string;
       readonly sealedName: string | null;
       readonly note: string | null;
+      readonly sourceEnvironmentId?: string;
+      readonly sourceName?: string;
+      readonly sourceSealedName?: string | null;
+      readonly overwrite?: boolean;
     }
   | {
       readonly kind: 'environment';
@@ -209,6 +213,12 @@ const skippedOf = Effect.fnUntraced(function* (ask: Ask, asked: AskedStep, step:
             name: entry.name,
             sealedName: entry.sealedName,
             note: entry.note,
+            ...((entry.op === 'copy' || entry.op === 'move') && {
+              sourceEnvironmentId: entry.sourceEnvironmentId,
+              sourceName: entry.sourceName,
+              sourceSealedName: entry.sourceSealedName,
+              overwrite: entry.overwrite,
+            }),
           }));
     }
   })();
@@ -247,11 +257,45 @@ const skippedOf = Effect.fnUntraced(function* (ask: Ask, asked: AskedStep, step:
           name: plainName,
           note: entry.note,
         });
+        const copyOrMoveFields =
+          entry.sourceEnvironmentId !== undefined && entry.sourceName !== undefined
+            ? yield* (() => {
+                const { sourceEnvironmentId, sourceName: storedSourceName } = entry;
+                const sourceEnvironment =
+                  (keptItem !== undefined && 'sourceEnvironment' in keptItem
+                    ? keptItem.sourceEnvironment
+                    : undefined) ??
+                  fallback?.addresses.get(sourceEnvironmentId) ??
+                  sourceEnvironmentId;
+                const plainSourceName = (() => {
+                  if (
+                    keptItem !== undefined &&
+                    'sourceName' in keptItem &&
+                    keptItem.sourceName !== undefined
+                  ) {
+                    return Effect.succeed(keptItem.sourceName);
+                  }
+                  if (fallback?.namesKey == null) return Effect.succeed(storedSourceName);
+                  return openStoredName(fallback.namesKey, {
+                    scopeId: sourceEnvironmentId,
+                    stored: {
+                      name: storedSourceName,
+                      sealedName: entry.sourceSealedName ?? null,
+                    },
+                  }).pipe(Effect.orElseSucceed(() => storedSourceName));
+                })();
+                return Effect.map(plainSourceName, sourceName => ({
+                  from: { environment: sourceEnvironment, name: sourceName },
+                  overwrite: entry.overwrite ?? false,
+                }));
+              })()
+            : null;
         const skippedItem: SkippedLine = {
           item: entry.item,
           op: entry.op,
           environment,
           name: plainName,
+          ...(copyOrMoveFields !== null && copyOrMoveFields),
           ...reason,
         };
         return skippedItem;

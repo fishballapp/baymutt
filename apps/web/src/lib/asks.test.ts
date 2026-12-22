@@ -7,6 +7,7 @@ import {
   decidedWord,
   effectiveWaits,
   isAllSkipped,
+  isValueItem,
   nextFocus,
   statusWord,
 } from './asks.ts';
@@ -34,7 +35,15 @@ const environments = (
 
 const secrets = (
   items: ReadonlyArray<{
-    readonly op?: 'set' | 'paste' | 'generate' | 'delete' | 'restore' | 'rollback';
+    readonly op?:
+      | 'set'
+      | 'paste'
+      | 'generate'
+      | 'delete'
+      | 'restore'
+      | 'rollback'
+      | 'copy'
+      | 'move';
     readonly environmentId: string;
     readonly isSkipped?: boolean;
     readonly isUnavailable?: boolean;
@@ -55,6 +64,17 @@ const secrets = (
       isUnavailable: entry.isUnavailable ?? false,
     })),
   }) as never as AskStep;
+
+describe('isValueItem', () => {
+  it('includes copy and move alongside set, paste and generate', () => {
+    for (const op of ['set', 'paste', 'generate', 'copy', 'move']) {
+      expect(isValueItem({ op })).toBe(true);
+    }
+    for (const op of ['delete', 'restore', 'rollback']) {
+      expect(isValueItem({ op })).toBe(false);
+    }
+  });
+});
 
 describe('approveLabel', () => {
   it('names the action, and a delete is danger', () => {
@@ -149,6 +169,37 @@ describe('approveLabel', () => {
       working: 'Sealing…',
       isDanger: false,
     });
+    expect(approveLabel(secrets([{ op: 'copy', environmentId: 'a' }]))).toEqual({
+      label: 'Approve secret change',
+      working: 'Sealing…',
+      isDanger: false,
+    });
+    expect(
+      approveLabel(
+        secrets([
+          { op: 'move', environmentId: 'a' },
+          { op: 'delete', environmentId: 'a' },
+        ]),
+        new Set([0]),
+      ),
+    ).toEqual({
+      label: 'Approve 1 of 2 secret changes',
+      working: 'Approving…',
+      isDanger: false,
+    });
+    expect(
+      approveLabel(
+        secrets([
+          { op: 'move', environmentId: 'a' },
+          { op: 'delete', environmentId: 'a' },
+        ]),
+        new Set([1]),
+      ),
+    ).toEqual({
+      label: 'Approve 1 of 2 secret changes',
+      working: 'Sealing…',
+      isDanger: false,
+    });
   });
 });
 
@@ -188,6 +239,15 @@ describe('partial-skip helpers', () => {
     ]);
     expect(effectiveWaits(step, new Set())).toEqual([0]);
     expect(effectiveWaits(step, new Set([0]))).toEqual([]);
+
+    const copyMoveStep = secrets([
+      { op: 'copy', environmentId: 'dest', waitsFor: [0] },
+      { op: 'move', environmentId: 'dest', waitsFor: [] },
+    ]);
+    expect(effectiveWaits(copyMoveStep, new Set())).toEqual([0]);
+    expect(effectiveWaits(copyMoveStep, new Set([0]))).toEqual([]);
+    expect(canSkipStepItems(copyMoveStep, { isBlocked: false, end: null })).toBe(true);
+    expect(isAllSkipped(copyMoveStep, new Set([0, 1]), null)).toBe(true);
   });
 
   it('allows skipping a single change item only when its end changes', () => {

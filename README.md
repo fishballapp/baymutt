@@ -63,7 +63,8 @@ writes a value. `baymutt --help` lists them all; `baymutt ask --help` prints an 
 - **An ask's steps** are `environments` (create, delete or restore), `access` (a new key that
   reads, until an end the owner picks), `change` (a key this login asked for reads more, gives
   some back, or gets a new end) and `secrets` (set a value from a file, an environment variable
-  or a dotenv file here; ask the owner to paste one; generate, delete, roll back or restore one).
+  or a dotenv file here; ask the owner to paste one; generate one; copy or move one from another
+  environment or name in the same org without reading it; delete, roll back or restore one).
   A step that needs an environment an earlier step creates waits for it. Nothing carries over to
   the next agent, which asks for itself.
 - **A key only reads.** Every value is written by the owner's browser: on its own, or when the
@@ -81,9 +82,11 @@ writes a value. `baymutt --help` lists them all; `baymutt ask --help` prints an 
 
   It works until it is revoked. The owner changes what it reads in the dashboard, and its key
   stays the same. Inside a sandbox, a key file's content works as `BAYMUTT_KEY`.
-- **A CLI before 0.13.0** still loads and answers unskipped asks, and does not read per-item skips
-  (and rejects an `access` or `change` step whose environments were narrowed): upgrade. One before
-  0.12.0 can no longer ask, and one before 0.11.0 can no longer write either.
+- **A CLI before 0.14.0** still loads values and answers asks without `copy` or `move`; while a
+  `copy` or `move` ask is pending on the same login, upgrade every CLI sharing that login before
+  sending another ask. One before 0.13.0 does not read per-item skips (and rejects an `access` or
+  `change` step whose environments were narrowed). One before 0.12.0 can no longer ask, and one
+  before 0.11.0 can no longer write either.
 
 ### Loading values with varlock
 

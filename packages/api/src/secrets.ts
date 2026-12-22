@@ -7,6 +7,7 @@ import * as HttpApiGroup from 'effect/http-api/HttpApiGroup';
 import * as OpenApi from 'effect/http-api/OpenApi';
 import * as Schema from 'effect/Schema';
 import {
+  AlreadyExistsError,
   LimitReachedError,
   NamesNotSealedError,
   NoAccessError,
@@ -107,6 +108,27 @@ export const WriteSecretPayloadSchema = Schema.Struct({
   sealedName: Schema.optionalKey(SealedNameSchema),
 });
 
+/** Re-sealed value and target slot for copying or moving a secret in one atomic write. */
+export const CopyOrMoveSecretPayloadSchema = Schema.Struct({
+  /** The source secret's current version that was opened and re-sealed. */
+  sourceVersion: VersionSchema,
+  /** Destination environment in the same org (may equal the source for a rename). */
+  targetEnvironmentId: Schema.String,
+  /** Destination secret index under the org's names key (or plain name in an unsealed org). */
+  targetName: StoredSecretNameSchema,
+  /** Sealed destination name; required when creating a new name (`version === 1`). */
+  targetSealedName: Schema.optionalKey(SealedNameSchema),
+  /** One above the destination secret's latest version (1 for a new name). */
+  version: VersionSchema,
+  /** The destination environment's current key version. */
+  keyVersion: Schema.Int,
+  /** Value re-sealed to the destination environment's key. */
+  ciphertext: CiphertextSchema,
+  /** Must be `true` if and only if the destination secret currently exists live. */
+  overwrite: Schema.Boolean,
+});
+export type CopyOrMoveSecretPayload = typeof CopyOrMoveSecretPayloadSchema.Type;
+
 export class SecretsGroup extends HttpApiGroup.make('secrets')
   .add(
     HttpApiEndpoint.get('list', '/environments/:environmentId/secrets', {
@@ -176,6 +198,32 @@ export class SecretsGroup extends HttpApiGroup.make('secrets')
     HttpApiEndpoint.post('purge', '/environments/:environmentId/secrets/:name/purge', {
       params: secretParams,
       error: [coded(NotFoundError), coded(OwnerRequiredError)],
+    }).annotateMerge(OpenApi.annotations({ exclude: true })),
+    HttpApiEndpoint.post('copy', '/environments/:environmentId/secrets/:name/copy', {
+      params: secretParams,
+      payload: CopyOrMoveSecretPayloadSchema,
+      success: SecretSchema,
+      error: [
+        coded(NotFoundError),
+        coded(OwnerRequiredError),
+        coded(AlreadyExistsError),
+        coded(VersionConflictError),
+        coded(LimitReachedError),
+        coded(NamesNotSealedError),
+      ],
+    }).annotateMerge(OpenApi.annotations({ exclude: true })),
+    HttpApiEndpoint.post('move', '/environments/:environmentId/secrets/:name/move', {
+      params: secretParams,
+      payload: CopyOrMoveSecretPayloadSchema,
+      success: SecretSchema,
+      error: [
+        coded(NotFoundError),
+        coded(OwnerRequiredError),
+        coded(AlreadyExistsError),
+        coded(VersionConflictError),
+        coded(LimitReachedError),
+        coded(NamesNotSealedError),
+      ],
     }).annotateMerge(OpenApi.annotations({ exclude: true })),
   )
   .middleware(Authenticated)

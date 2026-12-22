@@ -70,6 +70,8 @@ const ItemRowSchema = Schema.Struct({
     'paste',
     'generate',
     'rollback',
+    'copy',
+    'move',
   ]),
   environmentId: Schema.String,
   /** The item's own: the name a `create` gives the environment. */
@@ -96,6 +98,19 @@ const ItemRowSchema = Schema.Struct({
   latestVersion: Schema.NullOr(Schema.Finite),
   /** For a `rollback`: whether the version it names is still kept. */
   hasVersion: Schema.Finite,
+  /** For `copy` and `move`: the source slot and whether overwriting a live destination is required. */
+  sourceEnvironmentId: Schema.NullOr(Schema.String),
+  sourceSecretName: Schema.NullOr(Schema.String),
+  itemSourceSecretSealedName: Schema.NullOr(Schema.String),
+  overwrite: Schema.NullOr(Schema.Finite),
+  /** The source environment as it is now, when the ask's org has one with this id. */
+  hasSourceEnvironment: Schema.Finite,
+  sourceEnvironmentName: Schema.NullOr(Schema.String),
+  sourceEnvironmentSealedName: Schema.NullOr(Schema.String),
+  isSourceEnvironmentDeleted: Schema.NullOr(Schema.Finite),
+  /** The source secret as it is now. */
+  hasSourceSecret: Schema.Finite,
+  sourceCurrentVersion: Schema.NullOr(Schema.Finite),
 });
 export type ItemRow = typeof ItemRowSchema.Type;
 
@@ -136,6 +151,8 @@ const NEEDS: Record<StepType, Partial<Record<ItemRow['op'], Need>>> = {
     delete: 'live',
     restore: 'live',
     rollback: 'live',
+    copy: 'live',
+    move: 'live',
   },
 };
 
@@ -150,6 +167,11 @@ const isSecretReady = (item: ItemRow) => {
 const environmentState = (item: ItemRow) => {
   if (item.hasEnvironment === 0) return 'gone';
   return item.isEnvironmentDeleted === 1 ? 'binned' : 'live';
+};
+
+const sourceEnvironmentState = (item: ItemRow) => {
+  if (item.hasSourceEnvironment === 0) return 'gone';
+  return item.isSourceEnvironmentDeleted === 1 ? 'binned' : 'live';
 };
 
 /** An ask as the store holds it, for the methods that answer one. */
@@ -214,11 +236,19 @@ export const askRows = (sql: D1Client.D1Client) => {
             sc.current_version, sc.latest_version,
             i.op = 'rollback' AND EXISTS (SELECT 1 FROM secret_version v
               WHERE v.environment_id = e.id AND v.name = i.secret_name AND v.version = i.version)
-              AS has_version
+              AS has_version,
+            i.source_environment_id, i.source_secret_name,
+            i.source_secret_sealed_name AS item_source_secret_sealed_name, i.overwrite,
+            se.id IS NOT NULL AS has_source_environment, se.name AS source_environment_name,
+            se.sealed_name AS source_environment_sealed_name,
+            se.deleted_at IS NOT NULL AS is_source_environment_deleted,
+            ssc.name IS NOT NULL AS has_source_secret, ssc.current_version AS source_current_version
           FROM ask_item i
           JOIN ask p ON p.id = i.ask_id
           LEFT JOIN environment e ON e.id = i.environment_id AND e.org_id = p.org_id
           LEFT JOIN secret sc ON sc.environment_id = e.id AND sc.name = i.secret_name
+          LEFT JOIN environment se ON se.id = i.source_environment_id AND se.org_id = p.org_id
+          LEFT JOIN secret ssc ON ssc.environment_id = se.id AND ssc.name = i.source_secret_name
           WHERE ${matching(query)}
           ORDER BY p.created_at, i.step_position, i.position`,
   });
@@ -282,31 +312,78 @@ export const askRows = (sql: D1Client.D1Client) => {
       };
     };
 
+    const pendingBringers = (
+      stepPosition: number,
+      environmentId: string,
+      canCreate: boolean,
+    ): ReadonlyArray<number> => [
+      ...new Set(
+        itemRows
+          .filter(
+            bringer =>
+              bringer.stepPosition < stepPosition &&
+              bringer.environmentId === environmentId &&
+              bringer.secretName === null &&
+              statuses.get(bringer.stepPosition) === 'pending' &&
+              ((canCreate && bringer.op === 'create') ||
+                (bringer.op === 'restore' && environmentState(bringer) === 'binned')),
+          )
+          .map(bringer => bringer.stepPosition),
+      ),
+    ];
+
     const itemBlockers = (step: StepRow, item: ItemRow) => {
       if (statusOf(step) !== 'pending') return { waitsFor: [], isUnavailable: false };
       const need = NEEDS[step.type][item.op] ?? 'none';
       if (need === 'none') return { waitsFor: [], isUnavailable: false };
+      if (item.op === 'copy' || item.op === 'move') {
+        if (item.sourceEnvironmentId === null || item.overwrite === null) {
+          return { waitsFor: [], isUnavailable: true };
+        }
+        // A binned environment retains its secrets' `current_version`, so checking the source
+        // secret works even while the source environment waits on a `restore` step.
+        if (item.hasSourceSecret === 0 || item.sourceCurrentVersion === null) {
+          return { waitsFor: [], isUnavailable: true };
+        }
+        const isDestLive =
+          item.hasEnvironment === 1 && item.hasSecret === 1 && item.currentVersion !== null;
+        if ((item.overwrite === 1) !== isDestLive) {
+          return { waitsFor: [], isUnavailable: true };
+        }
+        const destState = environmentState(item);
+        const destWaits =
+          destState === 'live' ? [] : pendingBringers(step.position, item.environmentId, true);
+        if (destState !== 'live' && destWaits.length === 0) {
+          return { waitsFor: [], isUnavailable: true };
+        }
+        const sourceState = sourceEnvironmentState(item);
+        if (sourceState === 'gone') {
+          return { waitsFor: [], isUnavailable: true };
+        }
+        // Only a `restore` brings back an environment with an existing secret; a `create` is empty.
+        const sourceWaits =
+          sourceState === 'live'
+            ? []
+            : pendingBringers(step.position, item.sourceEnvironmentId, false);
+        if (sourceState !== 'live' && sourceWaits.length === 0) {
+          return { waitsFor: [], isUnavailable: true };
+        }
+        return {
+          waitsFor: [...new Set([...destWaits, ...sourceWaits])].toSorted(
+            (one, other) => one - other,
+          ),
+          isUnavailable: false,
+        };
+      }
       const state = environmentState(item);
       if (need === 'binned') return { waitsFor: [], isUnavailable: state !== 'binned' };
       if (need === 'present') return { waitsFor: [], isUnavailable: state === 'gone' };
       if (state === 'live') {
         return { waitsFor: [], isUnavailable: step.type === 'secrets' && !isSecretReady(item) };
       }
-      const pending = [
-        ...new Set(
-          itemRows
-            .filter(
-              bringer =>
-                bringer.stepPosition < step.position &&
-                bringer.environmentId === item.environmentId &&
-                bringer.secretName === null &&
-                statuses.get(bringer.stepPosition) === 'pending' &&
-                (bringer.op === 'create' ||
-                  (bringer.op === 'restore' && environmentState(bringer) === 'binned')),
-            )
-            .map(bringer => bringer.stepPosition),
-        ),
-      ].toSorted((one, other) => one - other);
+      const pending = pendingBringers(step.position, item.environmentId, true).toSorted(
+        (one, other) => one - other,
+      );
       return pending.length > 0
         ? { waitsFor: pending, isUnavailable: false }
         : { waitsFor: [], isUnavailable: true };
@@ -441,7 +518,11 @@ export const askRows = (sql: D1Client.D1Client) => {
         ...environmentOf(item),
         name: item.secretName,
         sealedName:
-          item.op === 'set' || item.op === 'paste' || item.op === 'generate'
+          item.op === 'set' ||
+          item.op === 'paste' ||
+          item.op === 'generate' ||
+          item.op === 'copy' ||
+          item.op === 'move'
             ? item.itemSecretSealedName
             : item.secretSealedName,
       };
@@ -469,6 +550,36 @@ export const askRows = (sql: D1Client.D1Client) => {
           };
         case 'generate':
           return { op: item.op, ...slot, ...next, ...meta };
+        case 'copy':
+        case 'move': {
+          if (
+            item.sourceEnvironmentId === null ||
+            item.sourceSecretName === null ||
+            item.overwrite === null
+          ) {
+            throw new Error(`ask ${item.askId} item ${item.position} has no copy/move source`);
+          }
+          const sourceNames =
+            item.hasSourceEnvironment === 1
+              ? { name: item.sourceEnvironmentName, sealedName: item.sourceEnvironmentSealedName }
+              : (created.get(item.sourceEnvironmentId) ?? { name: null, sealedName: null });
+          return {
+            op: item.op,
+            ...slot,
+            ...next,
+            ...meta,
+            sourceEnvironmentId: item.sourceEnvironmentId,
+            sourceEnvironmentName: sourceNames.name,
+            sourceEnvironmentSealedName: sourceNames.sealedName,
+            sourceName: item.sourceSecretName,
+            sourceSealedName: item.itemSourceSecretSealedName,
+            sourceCurrentVersion:
+              item.hasSourceEnvironment === 1 && item.isSourceEnvironmentDeleted === 0
+                ? item.sourceCurrentVersion
+                : null,
+            overwrite: item.overwrite === 1,
+          };
+        }
         case 'delete':
         case 'restore':
           return { op: item.op, ...slot, ...meta };

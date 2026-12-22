@@ -1484,10 +1484,14 @@ button.outline-item:hover,
 }
 .line-end {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   align-items: center;
   gap: 8px;
   text-align: right;
+}
+.line-end > .icon-btn {
+  flex: none;
 }
 /* A proposed value on its line: masked, its size, Reveal. */
 .line-value {

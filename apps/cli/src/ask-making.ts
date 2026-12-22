@@ -167,13 +167,13 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
 
   const askId = crypto.randomUUID();
   /** Environments earlier steps create or restore, by address: later steps name them by these ids. */
-  const brought = new Map<string, string>();
+  const brought = new Map<string, { readonly id: string; readonly op: 'create' | 'restore' }>();
   const live = (address: string) =>
     environments.find(
       environment => environment.orgId === org.id && environment.address === address,
     );
   const environmentOf = (address: string, path: string) => {
-    const id = brought.get(address) ?? live(address)?.id;
+    const id = brought.get(address)?.id ?? live(address)?.id;
     return id === undefined
       ? Effect.fail(
           usage(
@@ -191,6 +191,33 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
   ) {
     const environmentId = yield* environmentOf(item.environment, `${path}.environment`);
     const scope = { scopeId: environmentId, name: item.name };
+    if (item.op === 'copy' || item.op === 'move') {
+      if (brought.get(item.from.environment)?.op === 'create') {
+        return yield* usage(
+          `${path}.from.environment: ${item.from.environment} is created in an earlier step and has no secrets yet.`,
+        );
+      }
+      const sourceEnvironmentId = yield* environmentOf(
+        item.from.environment,
+        `${path}.from.environment`,
+      );
+      const sourcePlainName = item.from.name ?? item.name;
+      const destSealed = yield* crypto_(() => sealName(namesKey, scope));
+      const srcSealed = yield* crypto_(() =>
+        sealName(namesKey, { scopeId: sourceEnvironmentId, name: sourcePlainName }),
+      );
+      const overwrite = item.overwrite ?? false;
+      return {
+        op: item.op,
+        environmentId,
+        name: destSealed.name,
+        sealedName: destSealed.sealedName,
+        sourceEnvironmentId,
+        sourceName: srcSealed.name,
+        sourceSealedName: srcSealed.sealedName,
+        overwrite,
+      };
+    }
     if (item.op === 'delete' || item.op === 'restore' || item.op === 'rollback') {
       const name = yield* crypto_(() => nameIndex(namesKey, scope));
       return item.op === 'rollback'
@@ -262,7 +289,9 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
         );
         // Only later steps name what this one brings.
         for (const { asked } of resolved) {
-          if (asked.op !== 'delete') brought.set(asked.environment, asked.environmentId);
+          if (asked.op !== 'delete') {
+            brought.set(asked.environment, { id: asked.environmentId, op: asked.op });
+          }
         }
         return {
           step: {
@@ -381,6 +410,14 @@ export const makeAsk = Effect.fn('asks.make')(function* ({
                   name: item.name,
                   storedName: prepared.name,
                   ...(item.op === 'rollback' && { version: item.version }),
+                  ...((prepared.op === 'copy' || prepared.op === 'move') &&
+                    (item.op === 'copy' || item.op === 'move') && {
+                      sourceEnvironmentId: prepared.sourceEnvironmentId,
+                      sourceEnvironment: item.from.environment,
+                      sourceName: item.from.name ?? item.name,
+                      sourceStoredName: prepared.sourceName,
+                      overwrite: prepared.overwrite,
+                    }),
                 },
               }),
             ),

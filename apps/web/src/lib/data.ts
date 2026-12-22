@@ -788,6 +788,137 @@ export const rollbackSecretAtom = ApiClient.runtime.fn(
   { reactivityKeys: ['secrets', 'environments', 'bin', 'audit'] },
 );
 
+/**
+ * Copies or moves a secret's current value in this browser: opens the source value with the
+ * proven source environment key, seals it to the proven destination environment key, and writes
+ * the destination (plus deletes the source to the bin for `move`) in one request.
+ */
+export const copyOrMoveSecretAtom = ApiClient.runtime.fn(
+  ({
+    owner,
+    mode,
+    sourceEnvironment,
+    sourceSecret,
+    sourceVersion,
+    targetEnvironment,
+    targetName,
+    overwrite,
+  }: {
+    readonly owner: Owner;
+    readonly mode: 'copy' | 'move';
+    readonly sourceEnvironment: Pick<Environment, 'id' | 'orgId'>;
+    readonly sourceSecret: Pick<OpenedSecret, 'name' | 'openedName'>;
+    readonly sourceVersion: number;
+    readonly targetEnvironment: Pick<Environment, 'id' | 'orgId'>;
+    readonly targetName: string;
+    readonly overwrite: boolean;
+  }) =>
+    Effect.gen(function* () {
+      const sourceOpenedName = sourceSecret.openedName;
+      if (sourceOpenedName === null) {
+        return yield* new OwnerError({
+          message: 'This secret’s name does not open with your vault. Nothing was changed.',
+        });
+      }
+      const namesKey = yield* namesKeyFor(
+        (yield* currentNamesKeys(owner)).namesKeys,
+        sourceEnvironment.orgId,
+      );
+      const sourceOwned = yield* ownedEnvironment(owner, sourceEnvironment.id);
+      const targetOwned =
+        targetEnvironment.id === sourceEnvironment.id
+          ? sourceOwned
+          : yield* ownedEnvironment(owner, targetEnvironment.id);
+      const { secrets } = yield* ApiClient.use(client =>
+        client.secrets.list({ params: { environmentId: targetEnvironment.id } }),
+      );
+      const isListedAsWritten = secrets.some(
+        secret => secret.sealedName === null && secret.name === targetName,
+      );
+      if (namesKey === null && !isListedAsWritten) return yield* NOT_SEALED_YET('a new secret');
+      const stored =
+        namesKey === null
+          ? { name: targetName, sealedName: null }
+          : yield* keys(() =>
+              sealName(namesKey, { scopeId: targetEnvironment.id, name: targetName }),
+            );
+      const version = (secrets.find(secret => secret.name === stored.name)?.latestVersion ?? 0) + 1;
+      const sealed = yield* ApiClient.use(client =>
+        client.secrets.reveal({
+          params: { environmentId: sourceEnvironment.id, name: sourceSecret.name },
+          payload: { version: sourceVersion },
+        }),
+      );
+      const value = yield* keys(
+        () =>
+          openValue({
+            environmentKey: sourceOwned.key,
+            slot: {
+              environmentId: sourceEnvironment.id,
+              keyVersion: sealed.keyVersion,
+              name: sourceOpenedName,
+              version: sourceVersion,
+            },
+            ciphertext: sealed.ciphertext,
+          }),
+        'The store answered a value that does not open with this environment’s key. Nothing was changed.',
+      );
+      const ciphertext = yield* keys(() =>
+        sealValue({
+          environmentPublicKey: targetOwned.publicKey,
+          slot: {
+            environmentId: targetOwned.owned.environmentId,
+            keyVersion: targetOwned.keyVersion,
+            name: targetName,
+            version,
+          },
+          value,
+        }),
+      );
+      return yield* ApiClient.use(client =>
+        client.secrets[mode]({
+          params: { environmentId: sourceEnvironment.id, name: sourceSecret.name },
+          payload: {
+            sourceVersion,
+            targetEnvironmentId: targetEnvironment.id,
+            targetName: stored.name,
+            ...(stored.sealedName !== null && { targetSealedName: stored.sealedName }),
+            version,
+            keyVersion: targetOwned.keyVersion,
+            ciphertext,
+            overwrite,
+          },
+        }),
+      );
+    }).pipe(
+      faultsAsDefects,
+      Effect.catchTags({
+        AlreadyExistsError: () =>
+          Effect.fail(
+            new OwnerError({
+              message:
+                'A secret by that name already exists in the destination environment. Confirm overwrite to replace it.',
+            }),
+          ),
+        VersionConflictError: () =>
+          Effect.fail(
+            new OwnerError({
+              message: 'The secret changed while this form was open. Try again.',
+            }),
+          ),
+        NotFoundError: () =>
+          Effect.fail(
+            new OwnerError({
+              message:
+                'What you chose changed while this form was open. Check the destination and try again.',
+            }),
+          ),
+      }),
+      Effect.onError(() => Reactivity.invalidate(['secrets', 'environments'])),
+    ),
+  { reactivityKeys: ['secrets', 'environments', 'bin', 'audit'] },
+);
+
 // --- CLI logins and service accounts -----------------------------------------------------------
 
 type CredentialGrant = ServiceAccount['grants'][number];
@@ -1063,6 +1194,16 @@ export type OpenedSecretItem = WithEnvironmentName<StepOf<'secrets'>['items'][nu
    * then). Null for every other item.
    */
   readonly openedHint: string | null;
+  /**
+   * A `copy` or `move` item's source environment name opened under `orgId`. Null for other ops, or
+   * when it does not open.
+   */
+  readonly openedSourceEnvironmentName: string | null;
+  /**
+   * A `copy` or `move` item's source secret name opened under `sourceEnvironmentId`. Null for
+   * other ops, or when it does not open.
+   */
+  readonly openedSourceName: string | null;
 };
 
 export type OpenedAskStep =
@@ -1136,7 +1277,32 @@ const openAsk = async (owner: Owner, ask: Ask, namesKeys: NamesKeys): Promise<Op
       item.op !== 'paste' || item.sealedHint === null || opening === null
         ? null
         : await openHint({ ...opening, ciphertext: item.sealedHint }).catch(() => null);
-    return { ...(await named(item)), openedName, proposed, openedHint };
+    const openedSourceEnvironmentName =
+      (item.op === 'copy' || item.op === 'move') && item.sourceEnvironmentName !== null
+        ? await openStored(namesKeys, {
+            orgId,
+            scopeId: orgId,
+            name: item.sourceEnvironmentName,
+            sealedName: item.sourceEnvironmentSealedName,
+          })
+        : null;
+    const openedSourceName =
+      item.op === 'copy' || item.op === 'move'
+        ? await openStored(namesKeys, {
+            orgId,
+            scopeId: item.sourceEnvironmentId,
+            name: item.sourceName,
+            sealedName: item.sourceSealedName,
+          })
+        : null;
+    return {
+      ...(await named(item)),
+      openedName,
+      proposed,
+      openedHint,
+      openedSourceEnvironmentName,
+      openedSourceName,
+    };
   };
   const steps = await Promise.all(
     ask.steps.map(async (step): Promise<OpenedAskStep> => {
@@ -1355,7 +1521,8 @@ const readAnswer = Effect.fnUntraced(function* (
 /**
  * Each value a secrets step writes, sealed here to the key the vault proves for its environment,
  * for the slot the page read: the proposed value as the vault opened it, the one the owner
- * pasted (by the item's `item` index), or a new random one nobody sees. Skipped items are omitted.
+ * pasted (by the item's `item` index), a new random one nobody sees, or a source secret's current
+ * value re-sealed for `copy` and `move`. Skipped items are omitted.
  */
 const secretValues = Effect.fnUntraced(function* (
   owner: Owner,
@@ -1366,16 +1533,160 @@ const secretValues = Effect.fnUntraced(function* (
 ) {
   const { namesKeys } = yield* currentNamesKeys(owner);
   const kept = step.items.filter(({ item }) => !skippedSet.has(item));
+  const environmentIds = new Set<string>();
+  for (const entry of kept) {
+    environmentIds.add(entry.environmentId);
+    if (entry.op === 'copy' || entry.op === 'move') environmentIds.add(entry.sourceEnvironmentId);
+  }
+  const ownedByEnvironment = new Map(
+    yield* Effect.forEach(
+      environmentIds,
+      environmentId =>
+        Effect.map(
+          Effect.cached(ownedEnvironment(owner, environmentId)),
+          cached => [environmentId, cached] as const,
+        ),
+      { concurrency: 'unbounded' },
+    ),
+  );
+  const ownedFor = (environmentId: string) =>
+    ownedByEnvironment.get(environmentId) ?? ownedEnvironment(owner, environmentId);
+  const sourceSlots = [
+    ...new Map(
+      kept.flatMap(entry => {
+        if ((entry.op !== 'copy' && entry.op !== 'move') || entry.sourceCurrentVersion === null) {
+          return [];
+        }
+        const slotKey = `${entry.sourceEnvironmentId}\u0000${entry.sourceName}\u0000${entry.sourceCurrentVersion}`;
+        return [
+          [
+            slotKey,
+            {
+              environmentId: entry.sourceEnvironmentId,
+              name: entry.sourceName,
+              version: entry.sourceCurrentVersion,
+            },
+          ] as const,
+        ];
+      }),
+    ),
+  ];
+  const revealedBySource = new Map(
+    yield* Effect.forEach(
+      sourceSlots,
+      ([slotKey, { environmentId, name, version }]) =>
+        Effect.map(
+          Effect.cached(
+            ApiClient.use(client =>
+              client.secrets.reveal({
+                params: { environmentId, name },
+                payload: { version },
+              }),
+            ),
+          ),
+          cached => [slotKey, cached] as const,
+        ),
+      { concurrency: 'unbounded' },
+    ),
+  );
+  const revealFor = (environmentId: string, name: string, version: number) =>
+    revealedBySource.get(`${environmentId}\u0000${name}\u0000${version}`) ??
+    ApiClient.use(client =>
+      client.secrets.reveal({ params: { environmentId, name }, payload: { version } }),
+    );
   const values = yield* Effect.forEach(
     kept,
     entry =>
       Effect.gen(function* () {
-        if (entry.op !== 'set' && entry.op !== 'paste' && entry.op !== 'generate') return [];
+        if (
+          entry.op !== 'set' &&
+          entry.op !== 'paste' &&
+          entry.op !== 'generate' &&
+          entry.op !== 'copy' &&
+          entry.op !== 'move'
+        ) {
+          return [];
+        }
         const { nextVersion, keyVersion, environmentId } = entry;
         if (nextVersion === null || keyVersion === null) {
           return yield* NOTHING_SENT(
             'The environment does not exist yet. Approve the step that creates it first. Nothing was sent.',
           );
+        }
+        if (entry.op === 'copy' || entry.op === 'move') {
+          const { sourceCurrentVersion, sourceEnvironmentId } = entry;
+          if (sourceCurrentVersion === null) {
+            return yield* NOTHING_SENT(
+              'The source secret is no longer available. Nothing was sent. Refresh the ask and try again.',
+            );
+          }
+          yield* reopenEnvironments(namesKeys, ask.org.id, [entry]);
+          const destName = yield* reopenShown(namesKeys, {
+            orgId: ask.org.id,
+            scopeId: environmentId,
+            name: entry.name,
+            sealedName: entry.sealedName,
+            shown: entry.openedName,
+            what: 'This step',
+          });
+          yield* reopenShown(namesKeys, {
+            orgId: ask.org.id,
+            scopeId: ask.org.id,
+            name: entry.sourceEnvironmentName ?? '',
+            sealedName: entry.sourceEnvironmentSealedName,
+            shown: entry.openedSourceEnvironmentName,
+            what: 'This step',
+          });
+          const sourceName = yield* reopenShown(namesKeys, {
+            orgId: ask.org.id,
+            scopeId: sourceEnvironmentId,
+            name: entry.sourceName,
+            sealedName: entry.sourceSealedName,
+            shown: entry.openedSourceName,
+            what: 'This step',
+          });
+          const sourceOwned = yield* ownedFor(sourceEnvironmentId);
+          const sealed = yield* revealFor(
+            sourceEnvironmentId,
+            entry.sourceName,
+            sourceCurrentVersion,
+          );
+          const value = yield* keys(
+            () =>
+              openValue({
+                environmentKey: sourceOwned.key,
+                slot: {
+                  environmentId: sourceEnvironmentId,
+                  keyVersion: sealed.keyVersion,
+                  name: sourceName,
+                  version: sourceCurrentVersion,
+                },
+                ciphertext: sealed.ciphertext,
+              }),
+            'The store answered a source value that does not open with its environment’s key. Nothing was sent.',
+          );
+          const proven = yield* ownedFor(environmentId);
+          if (proven.keyVersion !== keyVersion) {
+            return yield* NOTHING_SENT(
+              'The environment key changed. Nothing was sent. Refresh the ask and try again.',
+            );
+          }
+          const ciphertext = yield* keys(() =>
+            sealValue({
+              environmentPublicKey: proven.publicKey,
+              slot: { environmentId, keyVersion, name: destName, version: nextVersion },
+              value,
+            }),
+          );
+          return [
+            {
+              item: entry.item,
+              version: nextVersion,
+              keyVersion,
+              ciphertext,
+              sourceVersion: sourceCurrentVersion,
+            },
+          ];
         }
         yield* reopenEnvironments(namesKeys, ask.org.id, [entry]);
         const name = yield* reopenShown(namesKeys, {
@@ -1400,7 +1711,7 @@ const secretValues = Effect.fnUntraced(function* (
               )
             : Effect.succeed(entry.proposed);
         })();
-        const proven = yield* ownedEnvironment(owner, environmentId);
+        const proven = yield* ownedFor(environmentId);
         if (proven.keyVersion !== keyVersion) {
           return yield* NOTHING_SENT(
             'The environment key changed. Nothing was sent. Refresh the ask and try again.',
@@ -1511,6 +1822,9 @@ const ASK_KEYS = [
   'audit',
 ] as const;
 
+const ASK_CHANGED_MESSAGE =
+  'Something changed since this ask was made. The ask has been refreshed; review the step and try again.';
+
 /**
  * Approves one step, making in this browser what its kept items name. One write, so the store has
  * all of it or none. One per step (`<ask id>/<index>`), so an answer in flight or failed on one
@@ -1557,13 +1871,8 @@ export const approveStepAtom = Atom.family((_step: string) =>
                   'What this step needs changed. The ask has been refreshed; review the step and try again.',
               }),
             ),
-          VersionConflictError: () =>
-            Effect.fail(
-              new OwnerError({
-                message:
-                  'Something changed since this ask was made. The ask has been refreshed; review the step and try again.',
-              }),
-            ),
+          AlreadyExistsError: () => Effect.fail(new OwnerError({ message: ASK_CHANGED_MESSAGE })),
+          VersionConflictError: () => Effect.fail(new OwnerError({ message: ASK_CHANGED_MESSAGE })),
         }),
         Effect.onError(() => Reactivity.invalidate(['asks'])),
       ),

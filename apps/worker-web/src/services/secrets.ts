@@ -4,7 +4,9 @@
 // the owner writes from the dashboard, and an approved ask step writes through `secretWrites`.
 import {
   type ActorIdentity,
+  AlreadyExistsError,
   type Bundle,
+  type CopyOrMoveSecretPayload,
   InvalidRequestError,
   type LimitReachedError,
   NameIndexSchema,
@@ -96,6 +98,32 @@ export class Secrets extends Context.Service<
     readonly reveal: (
       request: { readonly actor: ActorIdentity; readonly version: number } & Slot,
     ) => Effect.Effect<SealedVersion, NotFoundError | OwnerRequiredError>;
+    /** Copies a live secret's re-sealed value to another slot in the same org. Owner only. */
+    readonly copy: (
+      request: { readonly actor: ActorIdentity } & Slot & CopyOrMoveSecretPayload,
+    ) => Effect.Effect<
+      Secret,
+      | NotFoundError
+      | OwnerRequiredError
+      | AlreadyExistsError
+      | VersionConflictError
+      | LimitReachedError
+      | NamesNotSealedError
+      | InvalidRequestError
+    >;
+    /** Moves a live secret to another slot in the same org (target write + source to bin) atomically. */
+    readonly move: (
+      request: { readonly actor: ActorIdentity } & Slot & CopyOrMoveSecretPayload,
+    ) => Effect.Effect<
+      Secret,
+      | NotFoundError
+      | OwnerRequiredError
+      | AlreadyExistsError
+      | VersionConflictError
+      | LimitReachedError
+      | NamesNotSealedError
+      | InvalidRequestError
+    >;
   }
 >()('@baymutt/worker-web/services/Secrets') {
   static readonly layer = Layer.effect(
@@ -240,6 +268,160 @@ export class Secrets extends Context.Service<
         return yield* secret({ environmentId, name }).pipe(Effect.orDie);
       });
 
+      const copyOrMove = Effect.fnUntraced(function* (
+        mode: 'copy' | 'move',
+        {
+          actor,
+          environmentId,
+          name,
+          sourceVersion,
+          targetEnvironmentId,
+          targetName,
+          targetSealedName,
+          version,
+          keyVersion,
+          ciphertext,
+          overwrite,
+        }: { readonly actor: ActorIdentity } & Slot & CopyOrMoveSecretPayload,
+      ) {
+        const sourceAccess = yield* writable(actor, environmentId);
+        const targetAccess =
+          targetEnvironmentId === environmentId
+            ? sourceAccess
+            : yield* writable(actor, targetEnvironmentId);
+        if (sourceAccess.environment.orgId !== targetAccess.environment.orgId) {
+          return yield* new NotFoundError({
+            message:
+              'Source and target environments must belong to the same org. List an org’s environments with `baymutt env list`.',
+          });
+        }
+        if (targetEnvironmentId === environmentId && targetName === name) {
+          return yield* new InvalidRequestError({
+            message: `Cannot ${mode} a secret onto itself.`,
+          });
+        }
+        const [[sourceRow], [targetRow]] = yield* Effect.all(
+          [
+            secretRows({ environmentId, name }),
+            secretRows({ environmentId: targetEnvironmentId, name: targetName }),
+          ],
+          { concurrency: 2 },
+        ).pipe(Effect.orDie);
+        if (sourceRow === undefined || sourceRow.currentVersion === null) {
+          return yield* new NotFoundError({
+            message:
+              'This environment has no live secret by this name. List them with `baymutt secret list <environment>`.',
+          });
+        }
+        if (sourceRow.currentVersion !== sourceVersion) {
+          return yield* yield* writes.conflict({ environmentId, name });
+        }
+        const isTargetLive = targetRow !== undefined && targetRow.currentVersion !== null;
+        if (!overwrite && isTargetLive) {
+          return yield* new AlreadyExistsError({
+            message:
+              'A live secret by this name already exists in the target environment. Pass `"overwrite": true` to replace it.',
+          });
+        }
+        if (overwrite && !isTargetLive) {
+          return yield* new NotFoundError({
+            message:
+              'No live secret by this name exists in the target environment to overwrite. Set `overwrite` to `false`.',
+          });
+        }
+        if (targetRow === undefined) {
+          if (!targetAccess.areNamesSealed) {
+            return yield* namesNotSealed(targetAccess.environment.orgSlug);
+          }
+          if (!isNameIndex(targetName) || targetSealedName === undefined) {
+            return yield* new InvalidRequestError({
+              message:
+                'A new secret name is sent sealed (`targetSealedName`), as the dashboard does. Reload it and try again.',
+            });
+          }
+        }
+        yield* writes.underLimit({ environmentId: targetEnvironmentId, version });
+        const orgId = targetAccess.environment.orgId;
+        const by = actorOf(actor);
+        const now = yield* Clock.currentTimeMillis;
+        const alsoIf = sql`EXISTS (SELECT 1 FROM environment se
+            WHERE se.id = ${environmentId} AND se.org_id = ${orgId} AND se.deleted_at IS NULL)
+          AND EXISTS (SELECT 1 FROM secret ss
+            WHERE ss.environment_id = ${environmentId} AND ss.name = ${name}
+              AND ss.current_version = ${sourceVersion})
+          AND (EXISTS (SELECT 1 FROM secret ds
+            WHERE ds.environment_id = ${targetEnvironmentId} AND ds.name = ${targetName}
+              AND ds.current_version IS NOT NULL)) = ${overwrite ? 1 : 0}`;
+        const { statements: writeStmts, took } = yield* writes.writeStatements(
+          {
+            environmentId: targetEnvironmentId,
+            name: targetName,
+            version,
+            keyVersion,
+            ciphertext,
+            sealedName: targetRow === undefined ? targetSealedName : undefined,
+          },
+          { orgId, actor: by, action: 'secret.write', alsoIf },
+        );
+        const deleteStmts =
+          mode === 'move'
+            ? yield* writes.pointStatements(
+                { environmentId, name },
+                {
+                  to: null,
+                  orgId,
+                  actor: by,
+                  action: 'secret.delete',
+                  detail: null,
+                  now,
+                  onlyIf: took,
+                },
+              )
+            : [];
+        const [moved] = yield* sql.batch([...writeStmts, ...deleteStmts]).pipe(Effect.orDie);
+        if ((moved ?? []).length === 0) {
+          yield* writable(actor, environmentId);
+          if (targetEnvironmentId !== environmentId) yield* writable(actor, targetEnvironmentId);
+          const [[afterSource], [afterTarget]] = yield* Effect.all(
+            [
+              secretRows({ environmentId, name }),
+              secretRows({ environmentId: targetEnvironmentId, name: targetName }),
+            ],
+            { concurrency: 2 },
+          ).pipe(Effect.orDie);
+          if (afterSource === undefined || afterSource.currentVersion === null) {
+            return yield* new NotFoundError({
+              message:
+                'The source secret is no longer live. List them with `baymutt secret list <environment>`.',
+            });
+          }
+          if (afterSource.currentVersion !== sourceVersion) {
+            return yield* yield* writes.conflict({ environmentId, name });
+          }
+          const isAfterTargetLive =
+            afterTarget !== undefined && afterTarget.currentVersion !== null;
+          if (!overwrite && isAfterTargetLive) {
+            return yield* new AlreadyExistsError({
+              message:
+                'A live secret by this name already exists in the target environment. Pass `"overwrite": true` to replace it.',
+            });
+          }
+          if (overwrite && !isAfterTargetLive) {
+            return yield* new NotFoundError({
+              message:
+                'No live secret by this name exists in the target environment to overwrite. Set `overwrite` to `false`.',
+            });
+          }
+          return yield* yield* writes.conflict({
+            environmentId: targetEnvironmentId,
+            name: targetName,
+          });
+        }
+        return yield* secret({ environmentId: targetEnvironmentId, name: targetName }).pipe(
+          Effect.orDie,
+        );
+      });
+
       return Secrets.of({
         list: Effect.fn('Secrets.list')(function* ({ actor, environmentId }) {
           yield* access.environment(actor, environmentId);
@@ -358,6 +540,14 @@ export class Secrets extends Context.Service<
             version,
           })).pipe(Effect.orDie);
           return row;
+        }),
+
+        copy: Effect.fn('Secrets.copy')(function* (request) {
+          return yield* copyOrMove('copy', request);
+        }),
+
+        move: Effect.fn('Secrets.move')(function* (request) {
+          return yield* copyOrMove('move', request);
         }),
       });
     }),

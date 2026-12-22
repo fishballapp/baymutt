@@ -39,6 +39,12 @@ const SecretHandlers = HttpApiBuilder.group(
       purge: Effect.fn(function* ({ params }) {
         yield* bin.purgeSecret({ actor: yield* CurrentActor, ...params });
       }),
+      copy: Effect.fn(function* ({ params, payload }) {
+        return yield* secrets.copy({ actor: yield* CurrentActor, ...params, ...payload });
+      }),
+      move: Effect.fn(function* ({ params, payload }) {
+        return yield* secrets.move({ actor: yield* CurrentActor, ...params, ...payload });
+      }),
     });
   }),
 );

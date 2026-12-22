@@ -213,8 +213,10 @@ const Environment = ({ environment }: { readonly environment: OpenedEnvironment 
   const address = addressOf({ orgSlug: environment.orgSlug, name: environment.openedName });
   useTitle(address);
   const adding = useInlineForm(ADD_SECRET);
-  // The head's primary hides while a form is open (Add a secret, a Replace), not while History is.
-  const isReplacing = adding.openId?.startsWith('replace:') ?? false;
+  // The head's primary hides while a form is open (Add a secret, Replace, Copy or move), not while History is.
+  const isRowFormOpen =
+    (adding.openId?.startsWith('replace:') ?? false) ||
+    (adding.openId?.startsWith('copy-move:') ?? false);
   return (
     <>
       <PageHead
@@ -226,7 +228,7 @@ const Environment = ({ environment }: { readonly environment: OpenedEnvironment 
         }
         primary={
           !adding.isOpen &&
-          !isReplacing && (
+          !isRowFormOpen && (
             <Button kind="primary" onClick={adding.open}>
               Add a secret
             </Button>

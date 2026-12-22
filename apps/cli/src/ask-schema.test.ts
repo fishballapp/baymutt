@@ -54,6 +54,17 @@ const shapeRefusals: ReadonlyArray<readonly [string, unknown]> = [
   ['a set with no source', secrets({ op: 'set', ...slot })],
   ['two sources', secrets({ op: 'set', ...slot, from: { file: 'a', env: 'B' } })],
   ['a dotenv key on a file', secrets({ op: 'set', ...slot, from: { file: 'a', key: 'B' } })],
+  ['a copy with no source', secrets({ op: 'copy', ...slot })],
+  ['a copy with a file source', secrets({ op: 'copy', ...slot, from: { file: 'a' } })],
+  [
+    'a move with an invalid source address',
+    secrets({ op: 'move', ...slot, from: { environment: 'app' } }),
+  ],
+  [
+    'a copy with non-boolean overwrite',
+    secrets({ op: 'copy', ...slot, from: { environment: 'acme/x' }, overwrite: 'true' }),
+  ],
+  ['overwrite on set', secrets({ op: 'set', ...slot, from: { env: 'A' }, overwrite: true })],
   ['a bad address', one({ type: 'access', read: ['app'] })],
   ['a bad duration', one({ type: 'access', read: ['acme/x'], expires: '1w' })],
   ['a rollback to version 0', secrets({ op: 'rollback', ...slot, version: 0 })],
@@ -95,6 +106,28 @@ describe('the ask JSON Schema', () => {
       secrets({ op: 'set', ...slot, from: { dotenv: '.env', key: 'B' } }),
     ],
     ['a paste with a hint', secrets({ op: 'paste', ...slot, hint: 'the dashboard' })],
+    [
+      'a copy with same name',
+      secrets({ op: 'copy', ...slot, from: { environment: 'acme/shop/staging' } }),
+    ],
+    [
+      'a move with rename and overwrite',
+      secrets({
+        op: 'move',
+        ...slot,
+        from: { environment: 'acme/shop/staging', name: 'OLD_A' },
+        overwrite: true,
+      }),
+    ],
+    [
+      'a same-environment rename via move',
+      secrets({
+        op: 'move',
+        environment: 'acme/shop/staging',
+        name: 'NEW_A',
+        from: { environment: 'acme/shop/staging', name: 'OLD_A' },
+      }),
+    ],
   ])('takes %s, as `ask` does', (_, ask) => {
     expect(isTaken(ask)).toBe(true);
     expect(isAccepted(ask)).toBe(true);
@@ -114,6 +147,8 @@ describe('the ask JSON Schema', () => {
       '200 environments and secrets',
       'at least one of `read`, `giveBack` and `expires`',
       'exactly one of `file`, `env` or `dotenv`',
+      'cannot target itself',
+      '`overwrite` must be `true`',
       'never holds a value',
       'defaults to 1h',
     ]) {
@@ -121,9 +156,47 @@ describe('the ask JSON Schema', () => {
     }
     // These pass the schema and are refused by `ask`.
     const twoOrgs = one({ type: 'access', read: ['acme/x', 'globex/y'] });
+    const crossOrgSource = secrets({
+      op: 'copy',
+      ...slot,
+      from: { environment: 'globex/shop/staging' },
+    });
+    const selfCopy = secrets({ op: 'copy', ...slot, from: { environment: slot.environment } });
+    const sourceModified = one({
+      type: 'secrets',
+      items: [
+        { op: 'generate', environment: 'acme/shop/staging', name: 'A' },
+        { op: 'copy', ...slot, from: { environment: 'acme/shop/staging' } },
+      ],
+    });
+    const duplicateMove = one({
+      type: 'secrets',
+      items: [
+        {
+          op: 'move',
+          environment: 'acme/shop/a',
+          name: 'A',
+          from: { environment: 'acme/shop/staging' },
+        },
+        {
+          op: 'move',
+          environment: 'acme/shop/b',
+          name: 'A',
+          from: { environment: 'acme/shop/staging' },
+        },
+      ],
+    });
     const nothingAsked = one({ type: 'change', key });
     const twice = one({ type: 'access', read: ['acme/x', 'acme/x'] });
-    for (const ask of [twoOrgs, nothingAsked, twice]) {
+    for (const ask of [
+      twoOrgs,
+      crossOrgSource,
+      selfCopy,
+      sourceModified,
+      duplicateMove,
+      nothingAsked,
+      twice,
+    ]) {
       expect(isTaken(ask)).toBe(false);
       expect(isAccepted(ask)).toBe(true);
     }
@@ -141,6 +214,9 @@ describe('the ask JSON Schema', () => {
     expect($defs.ChangeStep?.required).toEqual(['type', 'key']);
     expect($defs.SetItem?.required).toEqual(['op', 'environment', 'name', 'from']);
     expect($defs.RollbackItem?.required).toEqual(['op', 'environment', 'name', 'version']);
+    expect($defs.CopyItem?.required).toEqual(['op', 'environment', 'name', 'from']);
+    expect($defs.MoveItem?.required).toEqual(['op', 'environment', 'name', 'from']);
+    expect($defs.SecretSource?.required).toEqual(['environment']);
   });
 
   it('names the kinds a step, an op and an expiry can be', () => {

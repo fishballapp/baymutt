@@ -435,3 +435,330 @@ describe('deleting and rolling back', () => {
     ).toMatchObject({ status: 404 });
   });
 });
+
+describe('copying and moving', () => {
+  it('copies and moves secrets atomically across environments or as a same-environment rename', async () => {
+    const { w, owner, environmentId, environment, write, secretName } = await setup();
+    const staging = await environment('app/staging');
+    await write(environmentId, 'API_KEY', 1);
+    await write(environmentId, 'API_KEY', 2);
+
+    // Cross-env copy: target gets v1, source stays live at v2, audit records secret.write only.
+    expect(
+      await call(
+        w,
+        'POST',
+        `/environments/${environmentId}/secrets/${secretName(environmentId, 'API_KEY')}/copy`,
+        owner,
+        {
+          sourceVersion: 2,
+          targetEnvironmentId: staging,
+          targetName: secretName(staging, 'API_KEY'),
+          targetSealedName: sealedOf('API_KEY'),
+          version: 1,
+          keyVersion: 1,
+          ciphertext: sealedLike('copied-v1', 96),
+          overwrite: false,
+        },
+      ),
+    ).toMatchObject({
+      status: 200,
+      body: {
+        name: secretName(staging, 'API_KEY'),
+        sealedName: sealedOf('API_KEY'),
+        currentVersion: 1,
+        latestVersion: 1,
+      },
+    });
+    expect(await ok(w, 'GET', `/environments/${environmentId}/secrets`, owner)).toMatchObject({
+      secrets: [{ name: secretName(environmentId, 'API_KEY'), currentVersion: 2 }],
+    });
+
+    // Cross-env move with overwrite: true on existing live target -> target v2, source to bin.
+    expect(
+      await call(
+        w,
+        'POST',
+        `/environments/${environmentId}/secrets/${secretName(environmentId, 'API_KEY')}/move`,
+        owner,
+        {
+          sourceVersion: 2,
+          targetEnvironmentId: staging,
+          targetName: secretName(staging, 'API_KEY'),
+          version: 2,
+          keyVersion: 1,
+          ciphertext: sealedLike('moved-v2', 96),
+          overwrite: true,
+        },
+      ),
+    ).toMatchObject({
+      status: 200,
+      body: {
+        name: secretName(staging, 'API_KEY'),
+        sealedName: sealedOf('API_KEY'),
+        currentVersion: 2,
+        latestVersion: 2,
+      },
+    });
+    expect(await ok(w, 'GET', `/environments/${environmentId}/secrets`, owner)).toMatchObject({
+      secrets: [
+        {
+          name: secretName(environmentId, 'API_KEY'),
+          currentVersion: null,
+          latestVersion: 2,
+          purgeAt: expect.any(Number),
+        },
+      ],
+    });
+    expect(
+      w.sqlite
+        .prepare(
+          'SELECT action, environment_id, secret_name, version FROM activity_event ORDER BY id DESC LIMIT 2',
+        )
+        .all()
+        .reverse(),
+    ).toEqual([
+      {
+        action: 'secret.write',
+        environment_id: staging,
+        secret_name: secretName(staging, 'API_KEY'),
+        version: 2,
+      },
+      {
+        action: 'secret.delete',
+        environment_id: environmentId,
+        secret_name: secretName(environmentId, 'API_KEY'),
+        version: null,
+      },
+    ]);
+
+    // Same-environment rename via move.
+    expect(
+      await call(
+        w,
+        'POST',
+        `/environments/${staging}/secrets/${secretName(staging, 'API_KEY')}/move`,
+        owner,
+        {
+          sourceVersion: 2,
+          targetEnvironmentId: staging,
+          targetName: secretName(staging, 'RENAMED_KEY'),
+          targetSealedName: sealedOf('RENAMED_KEY'),
+          version: 1,
+          keyVersion: 1,
+          ciphertext: sealedLike('renamed-v1', 96),
+          overwrite: false,
+        },
+      ),
+    ).toMatchObject({
+      status: 200,
+      body: { name: secretName(staging, 'RENAMED_KEY'), currentVersion: 1, latestVersion: 1 },
+    });
+    const stagingSecrets = (
+      await ok<{ secrets: { name: string; currentVersion: number | null }[] }>(
+        w,
+        'GET',
+        `/environments/${staging}/secrets`,
+        owner,
+      )
+    ).secrets;
+    expect(Object.fromEntries(stagingSecrets.map(s => [s.name, s.currentVersion]))).toEqual({
+      [secretName(staging, 'API_KEY')]: null,
+      [secretName(staging, 'RENAMED_KEY')]: 1,
+    });
+
+    // Copying back onto the binned name with overwrite: false revives it at latestVersion + 1.
+    expect(
+      await call(
+        w,
+        'POST',
+        `/environments/${staging}/secrets/${secretName(staging, 'RENAMED_KEY')}/copy`,
+        owner,
+        {
+          sourceVersion: 1,
+          targetEnvironmentId: staging,
+          targetName: secretName(staging, 'API_KEY'),
+          version: 3,
+          keyVersion: 1,
+          ciphertext: sealedLike('revived-v3', 96),
+          overwrite: false,
+        },
+      ),
+    ).toMatchObject({
+      status: 200,
+      body: {
+        name: secretName(staging, 'API_KEY'),
+        currentVersion: 3,
+        latestVersion: 3,
+        purgeAt: null,
+      },
+    });
+  });
+
+  it('enforces owner-only, same-org, non-self, strict overwrite, and version invariants', async () => {
+    const { w, owner, locked, environmentId, login, reader, org, environment, write, secretName } =
+      await setup();
+    const staging = await environment('app/staging');
+    const otherOrg = await org('other');
+    const elsewhere = await environment('other/prod', otherOrg);
+    await write(environmentId, 'SRC', 1);
+    await write(staging, 'LIVE', 1);
+    await write(staging, 'BINNED', 1);
+    await ok(
+      w,
+      'DELETE',
+      `/environments/${staging}/secrets/${secretName(staging, 'BINNED')}`,
+      owner,
+    );
+
+    const basePayload = {
+      sourceVersion: 1,
+      targetEnvironmentId: staging,
+      targetName: secretName(staging, 'FRESH'),
+      targetSealedName: sealedOf('FRESH'),
+      version: 1,
+      keyVersion: 1,
+      ciphertext: sealedLike('v1', 96),
+      overwrite: false,
+    };
+
+    // Non-owner and locked vault refused.
+    for (const op of ['copy', 'move'] as const) {
+      const path = `/environments/${environmentId}/secrets/${secretName(environmentId, 'SRC')}/${op}`;
+      for (const headers of [reader.headers, login.headers]) {
+        expect(await call(w, 'POST', path, headers, basePayload)).toMatchObject({
+          status: 403,
+          body: { code: 'OwnerRequiredError' },
+        });
+      }
+      expect(await call(w, 'POST', path, locked, basePayload)).toMatchObject({
+        status: 403,
+        body: { code: 'VaultLockedError' },
+      });
+    }
+
+    const copyPath = `/environments/${environmentId}/secrets/${secretName(environmentId, 'SRC')}/copy`;
+    const movePath = `/environments/${environmentId}/secrets/${secretName(environmentId, 'SRC')}/move`;
+
+    // Self copy/move refused.
+    expect(
+      await call(w, 'POST', movePath, owner, {
+        ...basePayload,
+        targetEnvironmentId: environmentId,
+        targetName: secretName(environmentId, 'SRC'),
+        version: 2,
+        overwrite: true,
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+
+    // Cross-org refused.
+    expect(
+      await call(w, 'POST', copyPath, owner, {
+        ...basePayload,
+        targetEnvironmentId: elsewhere,
+        targetName: secretName(elsewhere, 'FRESH'),
+      }),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+
+    // Strict overwrite: false on live -> AlreadyExistsError; true on missing or binned -> NotFoundError.
+    expect(
+      await call(w, 'POST', copyPath, owner, {
+        ...basePayload,
+        targetName: secretName(staging, 'LIVE'),
+        version: 2,
+        overwrite: false,
+      }),
+    ).toMatchObject({ status: 409, body: { code: 'AlreadyExistsError' } });
+    expect(
+      await call(w, 'POST', copyPath, owner, {
+        ...basePayload,
+        overwrite: true,
+      }),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+    expect(
+      await call(w, 'POST', copyPath, owner, {
+        ...basePayload,
+        targetName: secretName(staging, 'BINNED'),
+        version: 2,
+        overwrite: true,
+      }),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+
+    // Source version conflict and target version conflict.
+    expect(
+      await call(w, 'POST', copyPath, owner, { ...basePayload, sourceVersion: 2 }),
+    ).toMatchObject({ status: 409, body: { code: 'VersionConflictError', latestVersion: 1 } });
+    expect(await call(w, 'POST', copyPath, owner, { ...basePayload, version: 2 })).toMatchObject({
+      status: 409,
+      body: { code: 'VersionConflictError', latestVersion: 0 },
+    });
+
+    // Missing sealedName on new target refused.
+    const { targetSealedName: _, ...withoutSealedName } = basePayload;
+    expect(await call(w, 'POST', copyPath, owner, withoutSealedName)).toMatchObject({
+      status: 400,
+      body: { code: 'InvalidRequestError' },
+    });
+
+    // Source missing or binned -> NotFoundError.
+    expect(
+      await call(
+        w,
+        'POST',
+        `/environments/${staging}/secrets/${secretName(staging, 'BINNED')}/copy`,
+        owner,
+        basePayload,
+      ),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+  });
+
+  it('aborts atomically on concurrent source or target races during move', async () => {
+    const { w, owner, accountId, environmentId, environment, write, secretName } = await setup();
+    const staging = await environment('app/staging');
+    await write(environmentId, 'SRC', 1);
+    const movePath = `/environments/${environmentId}/secrets/${secretName(environmentId, 'SRC')}/move`;
+    const payload = {
+      sourceVersion: 1,
+      targetEnvironmentId: staging,
+      targetName: secretName(staging, 'DEST'),
+      targetSealedName: sealedOf('DEST'),
+      version: 1,
+      keyVersion: 1,
+      ciphertext: sealedLike('moved-v1', 96),
+      overwrite: false,
+    };
+
+    // Race 1: source updates between pre-check and batch -> VersionConflictError, target untouched.
+    w.beforeStatement(/INSERT INTO secret\b/, () => {
+      w.sqlite
+        .prepare(
+          'UPDATE secret SET current_version = 2, latest_version = 2 WHERE environment_id = ? AND name = ?',
+        )
+        .run(environmentId, secretName(environmentId, 'SRC'));
+    });
+    expect(await call(w, 'POST', movePath, owner, payload)).toMatchObject({
+      status: 409,
+      body: { code: 'VersionConflictError', latestVersion: 2 },
+    });
+    expect(await ok(w, 'GET', `/environments/${staging}/secrets`, owner)).toEqual({ secrets: [] });
+
+    // Race 2: target created live between pre-check and batch -> AlreadyExistsError, source stays live.
+    w.beforeStatement(/INSERT INTO secret\b/, () => {
+      const ownerJson = JSON.stringify({ kind: 'owner', id: accountId, name: 'Test owner' });
+      w.sqlite
+        .prepare(
+          `INSERT INTO secret
+             (environment_id, name, sealed_name, current_version, latest_version, updated_at, updated_by, write_id)
+           VALUES (?, ?, ?, 1, 1, 0, ?, 'raced')`,
+        )
+        .run(staging, secretName(staging, 'DEST'), sealedOf('DEST'), ownerJson);
+    });
+    expect(await call(w, 'POST', movePath, owner, { ...payload, sourceVersion: 2 })).toMatchObject({
+      status: 409,
+      body: { code: 'AlreadyExistsError' },
+    });
+    expect(await ok(w, 'GET', `/environments/${environmentId}/secrets`, owner)).toMatchObject({
+      secrets: [{ name: secretName(environmentId, 'SRC'), currentVersion: 2 }],
+    });
+  });
+});

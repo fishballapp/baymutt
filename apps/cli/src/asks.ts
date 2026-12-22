@@ -31,7 +31,16 @@ const AskedChangeItemSchema = Schema.Struct({
 });
 
 const AskedSecretItemSchema = Schema.Struct({
-  op: Schema.Literals(['set', 'paste', 'generate', 'delete', 'restore', 'rollback']),
+  op: Schema.Literals([
+    'set',
+    'paste',
+    'generate',
+    'delete',
+    'restore',
+    'rollback',
+    'copy',
+    'move',
+  ]),
   environmentId: Schema.String,
   environment: Schema.String,
   name: Schema.String,
@@ -39,6 +48,12 @@ const AskedSecretItemSchema = Schema.Struct({
   storedName: Schema.optionalKey(Schema.String),
   /** For `rollback`: the version number asked for. */
   version: Schema.optionalKey(Schema.Int),
+  /** For `copy` and `move`: the source slot and whether overwriting a live destination is required. */
+  sourceEnvironmentId: Schema.optionalKey(Schema.String),
+  sourceEnvironment: Schema.optionalKey(Schema.String),
+  sourceName: Schema.optionalKey(Schema.String),
+  sourceStoredName: Schema.optionalKey(Schema.String),
+  overwrite: Schema.optionalKey(Schema.Boolean),
 });
 
 /** What one step asked for, as typed here: what its answer is checked against. */
@@ -210,6 +225,24 @@ const hasSameItems = (asked: AskedStep, step: AskStep): boolean => {
           (returned.op !== 'rollback' || returned.version !== want.version)
         ) {
           return false;
+        }
+        if (want.op === 'copy' || want.op === 'move') {
+          if (returned.op !== want.op) return false;
+          if (
+            want.sourceEnvironmentId !== undefined &&
+            returned.sourceEnvironmentId !== want.sourceEnvironmentId
+          ) {
+            return false;
+          }
+          if (
+            want.sourceStoredName !== undefined &&
+            returned.sourceName !== want.sourceStoredName
+          ) {
+            return false;
+          }
+          if (want.overwrite !== undefined && returned.overwrite !== want.overwrite) {
+            return false;
+          }
         }
         return true;
       })

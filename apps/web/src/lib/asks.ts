@@ -60,7 +60,11 @@ const ENVIRONMENT_OPS = {
 
 /** The items of a secrets step that carry a value sealed here on approval. */
 export const isValueItem = (item: { readonly op: string }): boolean =>
-  item.op === 'set' || item.op === 'paste' || item.op === 'generate';
+  item.op === 'set' ||
+  item.op === 'paste' ||
+  item.op === 'generate' ||
+  item.op === 'copy' ||
+  item.op === 'move';
 
 /** How many items of a decided step were skipped. */
 export const skippedCount = (step: AskStep): number =>

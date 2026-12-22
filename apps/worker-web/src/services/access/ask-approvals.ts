@@ -357,7 +357,12 @@ export const askApprovals = ({
     if (step.type !== 'secrets') return yield* Effect.die(`ask ${ask.id}: not a secrets step`);
     const orgId = ask.org.id;
     const sealing = items.filter(
-      item => item.op === 'set' || item.op === 'paste' || item.op === 'generate',
+      item =>
+        item.op === 'set' ||
+        item.op === 'paste' ||
+        item.op === 'generate' ||
+        item.op === 'copy' ||
+        item.op === 'move',
     );
     if (
       !isSameSet(
@@ -365,7 +370,9 @@ export const askApprovals = ({
         sealing.map(item => String(item.position)),
       )
     ) {
-      return yield* mismatch('one value for each secret it sets, pastes or generates');
+      return yield* mismatch(
+        'one value for each secret it sets, pastes, generates, copies or moves',
+      );
     }
     const answered = values.map(value => {
       const item = sealing.find(ask => ask.position === value.item);
@@ -377,6 +384,19 @@ export const askApprovals = ({
     });
     // Each value was sealed for the slot the page showed: one written since moves the slot on.
     for (const { value, item, shown, name } of answered) {
+      const isCopyOrMove = shown.op === 'copy' || shown.op === 'move';
+      if (isCopyOrMove && value.sourceVersion === undefined) {
+        return yield* mismatch('a source version for each secret it copies or moves');
+      }
+      if (!isCopyOrMove && value.sourceVersion !== undefined) {
+        return yield* mismatch('a source version only for secrets it copies or moves');
+      }
+      if (isCopyOrMove && value.sourceVersion !== shown.sourceCurrentVersion) {
+        return yield* yield* writes.conflict({
+          environmentId: shown.sourceEnvironmentId,
+          name: shown.sourceName,
+        });
+      }
       if (value.version !== shown.nextVersion || value.keyVersion !== shown.keyVersion) {
         return yield* yield* writes.conflict({ environmentId: item.environmentId, name });
       }
@@ -399,6 +419,8 @@ export const askApprovals = ({
     const deletes = moved('delete');
     const restores = moved('restore');
     const rollbacks = moved('rollback');
+    const copiesAndMoves = answered.filter(({ item }) => item.op === 'copy' || item.op === 'move');
+    const moves = copiesAndMoves.filter(({ item }) => item.op === 'move');
     const slots = (
       rows: ReadonlyArray<{ item: ItemRow; name: string }>,
       version: (item: ItemRow) => number | null,
@@ -422,6 +444,25 @@ export const askApprovals = ({
         AND COALESCE((SELECT s.latest_version FROM secret s
           WHERE s.environment_id = json_extract(j.value, '$.e') AND s.name = json_extract(j.value, '$.n')), 0)
           = json_extract(j.value, '$.v') - 1))
+      AND NOT EXISTS (SELECT 1 FROM json_each(${json(
+        copiesAndMoves.map(({ value, item, name }) => ({
+          e: item.environmentId,
+          n: name,
+          se: item.sourceEnvironmentId,
+          sn: item.sourceSecretName,
+          sv: value.sourceVersion,
+          ow: item.overwrite,
+        })),
+      )}) j WHERE NOT (EXISTS (SELECT 1 FROM environment se
+          WHERE se.id = json_extract(j.value, '$.se') AND se.org_id = ${orgId} AND se.deleted_at IS NULL)
+        AND EXISTS (SELECT 1 FROM secret ss
+          WHERE ss.environment_id = json_extract(j.value, '$.se')
+            AND ss.name = json_extract(j.value, '$.sn')
+            AND ss.current_version = json_extract(j.value, '$.sv'))
+        AND (EXISTS (SELECT 1 FROM secret ds
+          WHERE ds.environment_id = json_extract(j.value, '$.e')
+            AND ds.name = json_extract(j.value, '$.n')
+            AND ds.current_version IS NOT NULL)) = (json_extract(j.value, '$.ow') = 1)))
       AND NOT EXISTS (SELECT 1 FROM json_each(${slots(deletes, () => null)}) j
         WHERE NOT (${live} AND ${secretIs(sql`s.current_version IS NOT NULL`)}))
       AND NOT EXISTS (SELECT 1 FROM json_each(${slots(restores, item => item.latestVersion)}) j
@@ -465,6 +506,19 @@ export const askApprovals = ({
                 { orgId, actor, action: 'secret.write', alsoIf: took },
               )
               .pipe(Effect.map(({ statements }) => statements)),
+          { concurrency: 1 },
+        )).flat(),
+        ...(yield* Effect.forEach(
+          moves,
+          ({ item }) => {
+            if (item.sourceEnvironmentId === null || item.sourceSecretName === null) {
+              return Effect.die(`ask ${ask.id}: a move item has no source`);
+            }
+            return writes.pointStatements(
+              { environmentId: item.sourceEnvironmentId, name: item.sourceSecretName },
+              { to: null, orgId, actor, action: 'secret.delete', detail: null, now, onlyIf: took },
+            );
+          },
           { concurrency: 1 },
         )).flat(),
         ...(yield* Effect.forEach(

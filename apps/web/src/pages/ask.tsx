@@ -82,7 +82,12 @@ const blockedOf = (step: OpenedAskStep): Blocked => {
     return step.items.some(
       item =>
         isUnopenedEnvironment(item) ||
-        (item.openedName === null && (!item.isUnavailable || item.sealedName !== null)),
+        (item.openedName === null && (!item.isUnavailable || item.sealedName !== null)) ||
+        ((item.op === 'copy' || item.op === 'move') &&
+          ((item.openedSourceEnvironmentName === null &&
+            (!item.isUnavailable || item.sourceEnvironmentName !== null)) ||
+            (item.openedSourceName === null &&
+              (!item.isUnavailable || item.sourceSealedName !== null)))),
     );
   })();
   if (hasUnopened) return 'unopened';

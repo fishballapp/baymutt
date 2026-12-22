@@ -27,6 +27,7 @@ import {
   openName,
   openOwnedEnvironment,
   openProposedValue,
+  openValue,
   recoveryVaultKey,
   rewrapDek,
   rewrapNamesKey,
@@ -373,6 +374,13 @@ type StoredAsk = {
         keyVersion?: number | null;
         value?: string | null;
         sealedHint?: string | null;
+        sourceEnvironmentId?: string;
+        sourceEnvironmentName?: string | null;
+        sourceEnvironmentSealedName?: string | null;
+        sourceName?: string;
+        sourceSealedName?: string | null;
+        sourceCurrentVersion?: number | null;
+        overwrite?: boolean;
       }
     >;
   }>;
@@ -792,15 +800,60 @@ const makeOwner = async (world: TestWorld) => {
                     });
                     hints.set(`${index}/${name}`, hint);
                   }
-                  const value = await (async () => {
-                    if (item.op === 'paste') return pasted[name] ?? 'pasted';
-                    if (item.op === 'generate') return `generated-${crypto.randomUUID()}`;
-                    return openProposedValue({
-                      accountKey: keys.accountKey,
-                      loginPublicKey: maker.publicKey,
-                      slot,
-                      ciphertext: item.value ?? '',
-                    });
+                  const { value, sourceVersion } = await (async () => {
+                    if (item.op === 'paste') return { value: pasted[name] ?? 'pasted' };
+                    if (item.op === 'generate') {
+                      return { value: `generated-${crypto.randomUUID()}` };
+                    }
+                    if (item.op === 'copy' || item.op === 'move') {
+                      const sourceEnvironmentId = item.sourceEnvironmentId;
+                      const storedSourceName = item.sourceName;
+                      const sourceCurrentVersion = item.sourceCurrentVersion;
+                      if (
+                        sourceEnvironmentId === undefined ||
+                        storedSourceName === undefined ||
+                        typeof sourceCurrentVersion !== 'number'
+                      ) {
+                        throw new Error(`copy/move item ${position} is missing source metadata`);
+                      }
+                      const revealed = await api<{
+                        version: number;
+                        keyVersion: number;
+                        ciphertext: string;
+                      }>(
+                        'POST',
+                        `/environments/${sourceEnvironmentId}/secrets/${storedSourceName}/reveal`,
+                        { version: sourceCurrentVersion },
+                      );
+                      const sourceEnv = await owned(sourceEnvironmentId);
+                      const { key: sourceKey } = await openOwnedEnvironment(keys, sourceEnv);
+                      const sourcePlainName = await openName(namesKeyOf(ask.org.id), {
+                        scopeId: sourceEnvironmentId,
+                        stored: {
+                          name: storedSourceName,
+                          sealedName: item.sourceSealedName ?? null,
+                        },
+                      });
+                      const plaintext = await openValue({
+                        environmentKey: sourceKey,
+                        slot: {
+                          environmentId: sourceEnvironmentId,
+                          keyVersion: revealed.keyVersion,
+                          name: sourcePlainName,
+                          version: revealed.version,
+                        },
+                        ciphertext: revealed.ciphertext,
+                      });
+                      return { value: plaintext, sourceVersion: sourceCurrentVersion };
+                    }
+                    return {
+                      value: await openProposedValue({
+                        accountKey: keys.accountKey,
+                        loginPublicKey: maker.publicKey,
+                        slot,
+                        ciphertext: item.value ?? '',
+                      }),
+                    };
                   })();
                   opened.set(`${index}/${name}`, value);
                   const environment = await owned(environmentId);
@@ -814,6 +867,7 @@ const makeOwner = async (world: TestWorld) => {
                       slot: { environmentId, keyVersion, name, version: nextVersion },
                       value,
                     }),
+                    ...(sourceVersion !== undefined && { sourceVersion }),
                   };
                 })(),
               ];
@@ -1311,6 +1365,65 @@ describe('ask schema and ask --check', () => {
       }
       // Without a login, `ask` refuses at the login layer (exit 3) while `--check` still validates.
       expect((yield* run(offlineWorld, computer, ['ask'], cases[4]?.[0])).exitCode).toBe(3);
+
+      // `copy` and `move` validate offline via `--check`, and reading from a created env is refused identically.
+      const copyMoveAsk = JSON.stringify({
+        reason: 'copy and move secrets',
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/preview',
+                name: 'SMTP_PASSWORD',
+                from: { environment: 'acme/a' },
+              },
+              {
+                op: 'move',
+                environment: 'acme/preview',
+                name: 'WEBHOOK_SECRET',
+                from: { environment: 'acme/a', name: 'OLD_WEBHOOK_SECRET' },
+                overwrite: true,
+              },
+            ],
+          },
+        ],
+      });
+      const checkedCopyMove = yield* run(offlineWorld, computer, ['ask', '--check'], copyMoveAsk);
+      expect(checkedCopyMove.exitCode).toBe(0);
+      expect(checkedCopyMove.lines[0]).toMatchObject({
+        isWellFormed: true,
+        isSent: false,
+        org: 'acme',
+        steps: [{ index: 0, type: 'secrets' }],
+      });
+
+      const fromCreatedAsk = JSON.stringify({
+        reason: 'copy from newly created env',
+        steps: [
+          { type: 'environments', items: [{ op: 'create', environment: 'acme/brand-new' }] },
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/a',
+                name: 'A',
+                from: { environment: 'acme/brand-new' },
+              },
+            ],
+          },
+        ],
+      });
+      const checkedCreated = yield* run(offlineWorld, computer, ['ask', '--check'], fromCreatedAsk);
+      const askedCreated = yield* run(world, laptop, ['ask'], fromCreatedAsk);
+      expect(checkedCreated.exitCode).toBe(2);
+      expect(askedCreated.exitCode).toBe(2);
+      expect(checkedCreated.error).toEqual(askedCreated.error);
+      expect(checkedCreated.error.message).toContain(
+        'steps[1].items[0].from.environment: acme/brand-new is created in an earlier step and has no secrets yet.',
+      );
     }),
   );
 });
@@ -3314,6 +3427,503 @@ describe('per-item skipping', () => {
             },
           ],
         });
+      }),
+  );
+});
+
+describe('copy and move secrets', () => {
+  it.effect(
+    'copies secrets (same name and renamed) in the owner’s browser without granting the login read access',
+    () =>
+      Effect.gen(function* () {
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(async () => {
+          await owner.createEnvironment('acme/app/staging');
+          await owner.createEnvironment('acme/app/production');
+          await owner.set('acme/app/staging', 'SMTP_PASSWORD', 'smtp-secret-value');
+          await owner.set('acme/app/staging', 'LEGACY_KEY', 'legacy-secret-value');
+        });
+
+        const id = yield* asked(world, laptop, {
+          reason: 'copy staging secrets to production',
+          steps: [
+            {
+              type: 'secrets',
+              items: [
+                {
+                  op: 'copy',
+                  environment: 'acme/app/production',
+                  name: 'SMTP_PASSWORD',
+                  from: { environment: 'acme/app/staging' },
+                },
+                {
+                  op: 'copy',
+                  environment: 'acme/app/production',
+                  name: 'API_KEY',
+                  from: { environment: 'acme/app/staging', name: 'LEGACY_KEY' },
+                },
+              ],
+            },
+          ],
+        });
+        yield* Effect.promise(() => owner.approveStep(id, 0));
+        const waited = yield* wait(world, laptop, id);
+        expect(waited.exitCode).toBe(0);
+        expect(waited.lines).toEqual([{ ask: id, index: 0, type: 'secrets', status: 'approved' }]);
+        expect(waited.stdout + waited.stderr).not.toContain('smtp-secret-value');
+        expect(waited.stdout + waited.stderr).not.toContain('legacy-secret-value');
+
+        // CLI login still holds no read access to either environment.
+        expect(yield* isRefused(load(world, laptop, 'acme/app/staging'))).toBe(true);
+        expect(yield* isRefused(load(world, laptop, 'acme/app/production'))).toBe(true);
+
+        // A reader key loads copied values from production and intact originals from staging.
+        const { agent } = yield* askApproved(
+          world,
+          owner,
+          laptop,
+          'acme/app/staging',
+          'acme/app/production',
+        );
+        expect(yield* load(world, agent, 'acme/app/production')).toEqual({
+          SMTP_PASSWORD: 'smtp-secret-value',
+          API_KEY: 'legacy-secret-value',
+        });
+        expect(yield* load(world, agent, 'acme/app/staging')).toEqual({
+          SMTP_PASSWORD: 'smtp-secret-value',
+          LEGACY_KEY: 'legacy-secret-value',
+        });
+      }),
+  );
+
+  it.effect(
+    'moves secrets (cross-env with rename and same-env rename) and sends sources to the bin restorable later',
+    () =>
+      Effect.gen(function* () {
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(async () => {
+          await owner.createEnvironment('acme/app/staging');
+          await owner.createEnvironment('acme/app/production');
+          await owner.set('acme/app/staging', 'OLD_WEBHOOK', 'webhook-value');
+          await owner.set('acme/app/production', 'OLD_NAME', 'renamed-value');
+        });
+
+        const id = yield* asked(world, laptop, {
+          reason: 'move and rename secrets',
+          steps: [
+            {
+              type: 'secrets',
+              items: [
+                {
+                  op: 'move',
+                  environment: 'acme/app/production',
+                  name: 'WEBHOOK_SECRET',
+                  from: { environment: 'acme/app/staging', name: 'OLD_WEBHOOK' },
+                },
+                {
+                  op: 'move',
+                  environment: 'acme/app/production',
+                  name: 'NEW_NAME',
+                  from: { environment: 'acme/app/production', name: 'OLD_NAME' },
+                },
+              ],
+            },
+          ],
+        });
+        yield* Effect.promise(() => owner.approveStep(id, 0));
+        expect((yield* wait(world, laptop, id)).exitCode).toBe(0);
+
+        const { agent } = yield* askApproved(
+          world,
+          owner,
+          laptop,
+          'acme/app/staging',
+          'acme/app/production',
+        );
+        expect(yield* load(world, agent, 'acme/app/production')).toEqual({
+          WEBHOOK_SECRET: 'webhook-value',
+          NEW_NAME: 'renamed-value',
+        });
+        expect(yield* load(world, agent, 'acme/app/staging')).toEqual({});
+
+        // Both moved sources are in the bin for 30 days.
+        const bin = yield* run(world, laptop, ['bin', 'list']);
+        expect(bin.json.secrets).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              environmentName: 'app/staging',
+              name: 'OLD_WEBHOOK',
+              latestVersion: 1,
+            }),
+            expect.objectContaining({
+              environmentName: 'app/production',
+              name: 'OLD_NAME',
+              latestVersion: 1,
+            }),
+          ]),
+        );
+
+        // Restoring a moved source from the bin brings its value back.
+        const restoreId = yield* asked(world, laptop, {
+          reason: 'restore moved secret from bin',
+          steps: [
+            {
+              type: 'secrets',
+              items: [{ op: 'restore', environment: 'acme/app/staging', name: 'OLD_WEBHOOK' }],
+            },
+          ],
+        });
+        yield* Effect.promise(() => owner.approveStep(restoreId, 0));
+        expect((yield* wait(world, laptop, restoreId)).exitCode).toBe(0);
+        expect(yield* load(world, agent, 'acme/app/staging')).toEqual({
+          OLD_WEBHOOK: 'webhook-value',
+        });
+      }),
+  );
+
+  it.effect('enforces strict overwrite semantics for copy and move', () =>
+    Effect.gen(function* () {
+      const { world, owner, laptop } = yield* paired;
+      yield* Effect.promise(async () => {
+        await owner.createEnvironment('acme/app/src');
+        await owner.createEnvironment('acme/app/dst');
+        await owner.set('acme/app/src', 'TOKEN', 'new-token');
+        await owner.set('acme/app/dst', 'TOKEN', 'old-token');
+        await owner.set('acme/app/dst', 'BINNED', 'binned-token');
+        await owner.deleteSecret('acme/app/dst', 'BINNED');
+      });
+
+      // overwrite omitted is refused when dest exists live (conflict, exit 6).
+      const refusedLive = yield* ask(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/app/dst',
+                name: 'TOKEN',
+                from: { environment: 'acme/app/src' },
+              },
+            ],
+          },
+        ],
+      });
+      expect(refusedLive.exitCode).toBe(6);
+
+      // overwrite: true succeeds when dest exists live.
+      const overwriteId = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/app/dst',
+                name: 'TOKEN',
+                from: { environment: 'acme/app/src' },
+                overwrite: true,
+              },
+            ],
+          },
+        ],
+      });
+      yield* Effect.promise(() => owner.approveStep(overwriteId, 0));
+      expect((yield* wait(world, laptop, overwriteId)).exitCode).toBe(0);
+
+      // overwrite: true is refused when dest does not exist (exit 5).
+      const refusedMissing = yield* ask(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/app/dst',
+                name: 'FRESH',
+                from: { environment: 'acme/app/src', name: 'TOKEN' },
+                overwrite: true,
+              },
+            ],
+          },
+        ],
+      });
+      expect(refusedMissing.exitCode).toBe(5);
+
+      // overwrite: true is refused when dest is in the bin (exit 5).
+      const refusedBinned = yield* ask(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/app/dst',
+                name: 'BINNED',
+                from: { environment: 'acme/app/src', name: 'TOKEN' },
+                overwrite: true,
+              },
+            ],
+          },
+        ],
+      });
+      expect(refusedBinned.exitCode).toBe(5);
+
+      // overwrite: true is refused when dest is a newly created env in an earlier step (exit 5).
+      const refusedNewEnv = yield* ask(world, laptop, {
+        steps: [
+          { type: 'environments', items: [{ op: 'create', environment: 'acme/app/new-dst' }] },
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/app/new-dst',
+                name: 'TOKEN',
+                from: { environment: 'acme/app/src' },
+                overwrite: true,
+              },
+            ],
+          },
+        ],
+      });
+      expect(refusedNewEnv.exitCode).toBe(5);
+
+      // overwrite omitted succeeds when dest is in the bin.
+      const overBinnedId = yield* asked(world, laptop, {
+        steps: [
+          {
+            type: 'secrets',
+            items: [
+              {
+                op: 'copy',
+                environment: 'acme/app/dst',
+                name: 'BINNED',
+                from: { environment: 'acme/app/src', name: 'TOKEN' },
+              },
+            ],
+          },
+        ],
+      });
+      yield* Effect.promise(() => owner.approveStep(overBinnedId, 0));
+      expect((yield* wait(world, laptop, overBinnedId)).exitCode).toBe(0);
+
+      const { agent } = yield* askApproved(world, owner, laptop, 'acme/app/dst');
+      expect(yield* load(world, agent, 'acme/app/dst')).toEqual({
+        TOKEN: 'new-token',
+        BINNED: 'new-token',
+      });
+    }),
+  );
+
+  it.effect(
+    'prints from, overwrite, and verified owner skip reason for skipped copy/move items',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(async () => {
+          await owner.createEnvironment('acme/app/staging');
+          await owner.createEnvironment('acme/app/production');
+          await owner.set('acme/app/staging', 'KEEP_ME', 'keep-val');
+          await owner.set('acme/app/staging', 'SKIP_COPY', 'skip-copy-val');
+          await owner.set('acme/app/staging', 'SKIP_MOVE', 'skip-move-val');
+          await owner.set('acme/app/production', 'SKIP_MOVE_DEST', 'existing-val');
+        });
+
+        const id = yield* asked(world, laptop, {
+          steps: [
+            {
+              type: 'secrets',
+              items: [
+                {
+                  op: 'copy',
+                  environment: 'acme/app/production',
+                  name: 'KEEP_ME',
+                  from: { environment: 'acme/app/staging' },
+                },
+                {
+                  op: 'copy',
+                  environment: 'acme/app/production',
+                  name: 'SKIP_COPY',
+                  from: { environment: 'acme/app/staging' },
+                },
+                {
+                  op: 'move',
+                  environment: 'acme/app/production',
+                  name: 'SKIP_MOVE_DEST',
+                  from: { environment: 'acme/app/staging', name: 'SKIP_MOVE' },
+                  overwrite: true,
+                },
+              ],
+            },
+          ],
+        });
+        yield* Effect.promise(() =>
+          owner.approveStep(id, 0, {
+            skipped: [
+              { item: 1, reason: 'Staging only.' },
+              { item: 2, reason: 'Keep existing production value.' },
+            ],
+          }),
+        );
+
+        const waited = yield* wait(world, laptop, id);
+        expect(waited.exitCode).toBe(0);
+        expect(waited.lines).toEqual([
+          {
+            ask: id,
+            index: 0,
+            type: 'secrets',
+            status: 'approved',
+            skipped: [
+              {
+                item: 1,
+                op: 'copy',
+                environment: 'acme/app/production',
+                name: 'SKIP_COPY',
+                from: { environment: 'acme/app/staging', name: 'SKIP_COPY' },
+                overwrite: false,
+                reason: 'Staging only.',
+              },
+              {
+                item: 2,
+                op: 'move',
+                environment: 'acme/app/production',
+                name: 'SKIP_MOVE_DEST',
+                from: { environment: 'acme/app/staging', name: 'SKIP_MOVE' },
+                overwrite: true,
+                reason: 'Keep existing production value.',
+              },
+            ],
+          },
+        ]);
+
+        // Fallback path when a local `.ask` record omits `items`: resolves source env and name via `listEnvironments` + `openStoredName`.
+        const id2 = yield* asked(world, laptop, {
+          steps: [
+            {
+              type: 'secrets',
+              items: [
+                {
+                  op: 'copy',
+                  environment: 'acme/app/production',
+                  name: 'KEEP_ME_2',
+                  from: { environment: 'acme/app/staging', name: 'KEEP_ME' },
+                },
+                {
+                  op: 'move',
+                  environment: 'acme/app/production',
+                  name: 'SKIP_MOVE_2',
+                  from: { environment: 'acme/app/staging', name: 'SKIP_MOVE' },
+                },
+              ],
+            },
+          ],
+        });
+        const recordPath = `${keysOf(laptop)}/${id2}.ask`;
+        const kept = JSON.parse(yield* fs.readFileString(recordPath));
+        const withoutItems = {
+          id: kept.id,
+          steps: kept.steps.map(
+            ({ asked: { items: _omitted, ...askedStep } }: { asked: Record<string, unknown> }) => ({
+              asked: askedStep,
+            }),
+          ),
+        };
+        yield* fs.writeFileString(recordPath, `${JSON.stringify(withoutItems)}\n`, { mode: 0o600 });
+        yield* Effect.promise(() =>
+          owner.approveStep(id2, 0, {
+            skipped: [{ item: 1, reason: 'Fallback skip reason.' }],
+          }),
+        );
+        const waitedFallback = yield* wait(world, laptop, id2);
+        expect(waitedFallback.exitCode).toBe(0);
+        expect(waitedFallback.lines[0].skipped).toEqual([
+          {
+            item: 1,
+            op: 'move',
+            environment: 'acme/app/production',
+            name: 'SKIP_MOVE_2',
+            from: { environment: 'acme/app/staging', name: 'SKIP_MOVE' },
+            overwrite: false,
+            reason: 'Fallback skip reason.',
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    'refuses a forged store that tampers with sourceEnvironmentId, sourceName, or overwrite on GET /asks/:id',
+    () =>
+      Effect.gen(function* () {
+        const { world, owner, laptop } = yield* paired;
+        yield* Effect.promise(async () => {
+          await owner.createEnvironment('acme/app/staging');
+          await owner.createEnvironment('acme/app/production');
+          await owner.set('acme/app/staging', 'API_KEY', 'staging-val');
+        });
+
+        const id = yield* asked(world, laptop, {
+          steps: [
+            {
+              type: 'secrets',
+              items: [
+                {
+                  op: 'copy',
+                  environment: 'acme/app/production',
+                  name: 'API_KEY',
+                  from: { environment: 'acme/app/staging' },
+                },
+              ],
+            },
+          ],
+        });
+
+        const tamper = (mutate: (item: Record<string, unknown>) => void): TestWorld => ({
+          ...world,
+          fetch: async (input, init) => {
+            const response = await world.fetch(new Request(input, init));
+            const body = JSON.parse(await response.text());
+            if (Array.isArray(body?.steps) && Array.isArray(body.steps[0]?.items)) {
+              mutate(body.steps[0].items[0]);
+            }
+            return new Response(JSON.stringify(body), {
+              status: response.status,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        });
+
+        const forgedSourceEnv = yield* wait(
+          tamper(item => {
+            item.sourceEnvironmentId = crypto.randomUUID();
+          }),
+          laptop,
+          id,
+        );
+        expect(forgedSourceEnv.exitCode).toBe(8);
+        expect(forgedSourceEnv.error).toMatchObject({ code: 'IntegrityError' });
+
+        const forgedSourceName = yield* wait(
+          tamper(item => {
+            item.sourceName = 'tampered-stored-name';
+          }),
+          laptop,
+          id,
+        );
+        expect(forgedSourceName.exitCode).toBe(8);
+        expect(forgedSourceName.error).toMatchObject({ code: 'IntegrityError' });
+
+        const forgedOverwrite = yield* wait(
+          tamper(item => {
+            item.overwrite = true;
+          }),
+          laptop,
+          id,
+        );
+        expect(forgedOverwrite.exitCode).toBe(8);
+        expect(forgedOverwrite.error).toMatchObject({ code: 'IntegrityError' });
       }),
   );
 });

@@ -696,6 +696,97 @@ const skipItems = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
 };
 
 /**
+ * Copying and moving secrets in an ask: same-name copy, renamed cross-env move, and overwrite of
+ * an existing secret — re-sealed in the owner's browser without granting the agent read access.
+ */
+const copyAndMove = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
+  const ask = sendAsk(laptop, {
+    reason: 'copy shared keys and move the partial key to staging',
+    steps: [
+      {
+        type: 'secrets',
+        items: [
+          {
+            op: 'copy',
+            environment: 'acme/worker/partial-keep',
+            name: 'RESEND_API_KEY',
+            from: { environment: 'acme/app/production' },
+          },
+          {
+            op: 'move',
+            environment: 'acme/worker/staging',
+            name: 'MOVED_KEEP_KEY',
+            from: { environment: 'acme/worker/partial-keep', name: 'PARTIAL_KEEP_KEY' },
+          },
+          {
+            op: 'copy',
+            environment: 'acme/worker/staging',
+            name: 'SENTRY_DSN',
+            from: { environment: 'acme/app/production', name: 'STRIPE_SECRET_KEY' },
+            overwrite: true,
+          },
+        ],
+      },
+    ],
+  });
+  await page.goto(ask.url);
+  await page.getByText('from acme/app/production').waitFor();
+  check(
+    'copy and move items show source environment, rename, overwrite warning, and bin notice',
+    (await page.getByText('from acme/app/production').count()) === 1 &&
+      (await page.getByText('from PARTIAL_KEEP_KEY in acme/worker/partial-keep').count()) === 1 &&
+      (await page.getByText('from STRIPE_SECRET_KEY in acme/app/production').count()) === 1 &&
+      (await page.getByText('overwrites existing').count()) === 1 &&
+      (await page
+        .getByText(
+          'Values are sealed in your browser. baymutt cannot read them. The moved original goes to the bin for 30 days.',
+        )
+        .count()) === 1,
+  );
+  await shoot(page, 'p18-ask-copy-move');
+  await shootPhone(page, 'p18b-ask-copy-move-phone');
+  await page.getByRole('button', { name: 'Approve 3 secret changes' }).click();
+  await page.getByRole('heading', { name: 'Ask answered' }).waitFor();
+  const waited = waitAsk(laptop, ask.id);
+  const stagingSecrets = (
+    laptop.cli(['secret', 'list', 'acme/worker/staging']).json?.secrets ?? []
+  ).map((secret: { name: string }) => secret.name);
+  const keepSecrets = (
+    laptop.cli(['secret', 'list', 'acme/worker/partial-keep']).json?.secrets ?? []
+  ).map((secret: { name: string }) => secret.name);
+  const inBin = (laptop.cli(['bin', 'list']).json?.secrets ?? []).map(
+    (secret: { name: string }) => secret.name,
+  );
+  check(
+    'approving copy and move writes the destinations, keeps copy source, and bins move source',
+    waited.status === 0 &&
+      keepSecrets.includes('RESEND_API_KEY') &&
+      !keepSecrets.includes('PARTIAL_KEEP_KEY') &&
+      stagingSecrets.includes('MOVED_KEEP_KEY') &&
+      inBin.includes('PARTIAL_KEEP_KEY'),
+  );
+  // Restore the moved source so the bin stays clean for the later Bin checks, proving rollback works.
+  const restoreAsk = sendAsk(laptop, {
+    reason: 'restore moved source after verifying bin',
+    steps: [
+      {
+        type: 'secrets',
+        items: [
+          { op: 'restore', environment: 'acme/worker/partial-keep', name: 'PARTIAL_KEEP_KEY' },
+        ],
+      },
+    ],
+  });
+  await page.goto(restoreAsk.url);
+  await page.getByRole('button', { name: 'Approve secret change' }).click();
+  await page.getByRole('heading', { name: 'Ask answered' }).waitFor();
+  check(
+    'the moved source restores cleanly from the bin',
+    waitAsk(laptop, restoreAsk.id).status === 0,
+  );
+};
+
+/**
  * Every step type approved and rejected on the ask page, and what the terminal then reads. Leaves
  * the agent key it made and the env that loads with it for later steps.
  */
@@ -710,6 +801,7 @@ export const asks = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
   await withdrawn({ laptop, page });
   await expired({ laptop, page });
   await skipItems({ laptop, page });
+  await copyAndMove({ laptop, page });
   await page.goto(`${WEB}/orgs/acme/asks`);
   await page.getByText('No asks waiting').waitFor();
   check('with nothing waiting, Asks shows its empty state', true);

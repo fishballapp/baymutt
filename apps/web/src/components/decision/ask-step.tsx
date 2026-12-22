@@ -442,27 +442,54 @@ const DECIDED_WORDS = {
 const secretOpWord = (item: OpenedSecretItem): string => {
   if (item.op === 'set' || item.op === 'paste') return DECIDED_WORDS[item.op];
   if (item.op === 'rollback') return `roll back to version ${item.version}`;
+  if (item.op === 'copy' || item.op === 'move') {
+    return item.overwrite ? `${item.op}, overwrites existing` : item.op;
+  }
   return OP_WORDS[item.op];
 };
 
 const SecretLine = ({
+  orgSlug,
   item,
   makerName,
   environmentSaid,
+  sourceEnvironmentSaid,
   answer,
   sentItemNotes,
 }: {
+  readonly orgSlug: string;
   readonly item: OpenedSecretItem;
   readonly makerName: string;
   readonly environmentSaid: string | null;
+  readonly sourceEnvironmentSaid: string | null;
   readonly answer: Answering | null;
   readonly sentItemNotes: ReadonlyMap<number, string> | undefined;
 }) => {
   const detail = secretOpWord(item);
   const accessibleName = item.openedName ?? NAME_NOT_OPENED;
+  const sourceLine = (() => {
+    if (item.op !== 'copy' && item.op !== 'move') return null;
+    const isSameName = item.openedSourceName !== null && item.openedSourceName === item.openedName;
+    const sourceNote =
+      sourceEnvironmentSaid !== null && item.sourceEnvironmentId !== item.environmentId
+        ? `, ${sourceEnvironmentSaid}`
+        : null;
+    return (
+      <p className="hint">
+        from{' '}
+        {!isSameName && (
+          <>
+            <SealedName name={item.openedSourceName} /> in{' '}
+          </>
+        )}
+        <Address orgSlug={orgSlug} name={item.openedSourceEnvironmentName} />
+        {sourceNote}
+      </p>
+    );
+  })();
   if (answer === null) {
     const said = itemSaidOf(item, makerName, sentItemNotes);
-    if (said !== null) {
+    if (said !== null || sourceLine !== null) {
       return (
         <li className={cn('field', item.isSkipped && 'is-skipped')}>
           <span className="line">
@@ -472,7 +499,8 @@ const SecretLine = ({
             </span>
             <span className="muted">{detail}</span>
           </span>
-          <p className="item-said">{said}</p>
+          {sourceLine}
+          {said !== null && <p className="item-said">{said}</p>}
         </li>
       );
     }
@@ -495,7 +523,24 @@ const SecretLine = ({
     );
   }
   if (!answer.isBlocked && item.isUnavailable) {
-    const unavailableText = environmentSaid === null ? 'unavailable' : detail;
+    const hasEnvironmentReason = environmentSaid !== null || sourceEnvironmentSaid !== null;
+    const unavailableText = hasEnvironmentReason ? detail : 'unavailable';
+    if (sourceLine !== null) {
+      return (
+        <li className="field is-skipped">
+          <span className="line">
+            <span className="item-name">
+              <SealedName name={item.openedName} />
+              {unavailableText !== 'unavailable' && (
+                <span className="visually-hidden"> (unavailable)</span>
+              )}
+            </span>
+            <span className="muted">{unavailableText}</span>
+          </span>
+          {sourceLine}
+        </li>
+      );
+    }
     return (
       <li className="is-skipped">
         <span className="item-name">
@@ -565,6 +610,33 @@ const SecretLine = ({
           <BaseField.Description className="hint">{hint}</BaseField.Description>
         )}
       </BaseField.Root>
+    );
+  }
+  if (sourceLine !== null) {
+    const opBadge =
+      (item.op === 'copy' || item.op === 'move') && item.overwrite ? (
+        <span>
+          <span className="muted">{item.op}, </span>
+          <span className="warn">overwrites existing</span>
+        </span>
+      ) : (
+        <span className="muted">{detail}</span>
+      );
+    return (
+      <li className="field">
+        <span className="line">
+          <SealedName name={item.openedName} />
+          {skipButton !== null ? (
+            <span className="line-end">
+              {opBadge}
+              {skipButton}
+            </span>
+          ) : (
+            opBadge
+          )}
+        </span>
+        {sourceLine}
+      </li>
     );
   }
   if (skipButton !== null) {
@@ -739,9 +811,15 @@ export const StepGrants = ({
               {items.map(item => (
                 <SecretLine
                   key={item.name}
+                  orgSlug={orgSlug}
                   item={item}
                   makerName={makerName}
                   environmentSaid={said}
+                  sourceEnvironmentSaid={
+                    item.op === 'copy' || item.op === 'move'
+                      ? mark(item.sourceEnvironmentId, item.waitsFor)
+                      : null
+                  }
                   answer={answer}
                   sentItemNotes={sentItemNotes}
                 />
@@ -776,9 +854,18 @@ export const makesOf = (
   }
   if (step.type === 'secrets') {
     const kept = step.items.filter(({ item }) => !skippedItems.has(item));
-    return kept.some(isValueItem)
-      ? 'Values are sealed in your browser. baymutt cannot read them.'
-      : null;
+    const moveCount = kept.filter(item => item.op === 'move').length;
+    return (
+      [
+        kept.some(isValueItem) && 'Values are sealed in your browser. baymutt cannot read them.',
+        moveCount > 0 &&
+          (moveCount === 1
+            ? 'The moved original goes to the bin for 30 days.'
+            : 'Moved originals go to the bin for 30 days.'),
+      ]
+        .filter(Boolean)
+        .join(' ') || null
+    );
   }
   const kept = step.items.filter(({ item }) => !skippedItems.has(item));
   const createCount = kept.filter(item => item.op === 'create').length;
@@ -928,6 +1015,15 @@ const namesOf = (
     return [...step.read, ...step.giveBack]
       .filter(({ item }) => !skippedItems.has(item))
       .map(({ environmentId }) => environmentId);
+  }
+  if (step.type === 'secrets') {
+    return step.items
+      .filter(({ item }) => !skippedItems.has(item))
+      .flatMap(entry =>
+        entry.op === 'copy' || entry.op === 'move'
+          ? [entry.environmentId, entry.sourceEnvironmentId]
+          : [entry.environmentId],
+      );
   }
   return step.items
     .filter(({ item }) => !skippedItems.has(item))

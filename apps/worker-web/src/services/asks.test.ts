@@ -32,6 +32,13 @@ type Item = {
   keyVersion?: number | null;
   value?: string | null;
   sealedHint?: string | null;
+  sourceEnvironmentId?: string;
+  sourceEnvironmentName?: string | null;
+  sourceEnvironmentSealedName?: string | null;
+  sourceName?: string;
+  sourceSealedName?: string | null;
+  sourceCurrentVersion?: number | null;
+  overwrite?: boolean;
   isSkipped: boolean;
   note: string | null;
   waitsFor: number[];
@@ -158,6 +165,9 @@ const setup = async () => {
                 version: item.nextVersion,
                 keyVersion: item.keyVersion,
                 ciphertext: sealedLike(`value-${item.item}`, 96),
+                ...((item.op === 'copy' || item.op === 'move') && {
+                  sourceVersion: item.sourceCurrentVersion,
+                }),
               },
             ],
       ),
@@ -1820,5 +1830,592 @@ describe('skipping items', () => {
         { item: 1, environmentId: staging, waitsFor: [], isUnavailable: true },
       ],
     });
+  });
+});
+
+describe('copying and moving secrets in asks', () => {
+  const copyOrMoveItem = (
+    op: 'copy' | 'move',
+    sourceEnvironmentId: string,
+    sourceName: string,
+    destEnvironmentId: string,
+    destName: string,
+    overwrite = false,
+  ) => ({
+    op,
+    environmentId: destEnvironmentId,
+    name: indexOf(destEnvironmentId, destName),
+    sealedName: sealedOf(destName),
+    sourceEnvironmentId,
+    sourceName: indexOf(sourceEnvironmentId, sourceName),
+    sourceSealedName: sealedOf(sourceName),
+    overwrite,
+  });
+
+  it('copies across environments, renames, fans out, and combines copy + one move from the same source', async () => {
+    const world = await setup();
+    const { w, owner, orgId, staging, production, asked, approve, read, sealing, secrets, write } =
+      world;
+    await write(staging, 'API_KEY', 1);
+    await write(staging, 'API_KEY', 2);
+    await write(staging, 'SHARED', 1);
+
+    // Step 0: same-name copy across envs, cross-env rename, and same-env rename.
+    const ask = await asked([
+      {
+        type: 'secrets',
+        items: [
+          copyOrMoveItem('copy', staging, 'API_KEY', production, 'API_KEY'),
+          copyOrMoveItem('copy', staging, 'API_KEY', production, 'PROD_API_KEY'),
+          copyOrMoveItem('copy', staging, 'API_KEY', staging, 'API_KEY_BACKUP'),
+        ],
+      },
+      // Step 1: copy + one move from the same source in one step.
+      {
+        type: 'secrets',
+        items: [
+          copyOrMoveItem('copy', staging, 'SHARED', production, 'SHARED_COPY'),
+          copyOrMoveItem('move', staging, 'SHARED', production, 'SHARED_MOVED'),
+        ],
+      },
+    ]);
+
+    const step0 = (await read(ask.id)).steps[0] as Step;
+    expect(step0.items).toMatchObject([
+      {
+        op: 'copy',
+        environmentId: production,
+        name: indexOf(production, 'API_KEY'),
+        nextVersion: 1,
+        keyVersion: 1,
+        sourceEnvironmentId: staging,
+        sourceEnvironmentName: indexOf(orgId, 'app/staging'),
+        sourceEnvironmentSealedName: sealedOf('app/staging'),
+        sourceName: indexOf(staging, 'API_KEY'),
+        sourceSealedName: sealedOf('API_KEY'),
+        sourceCurrentVersion: 2,
+        overwrite: false,
+      },
+      { op: 'copy', name: indexOf(production, 'PROD_API_KEY'), sourceCurrentVersion: 2 },
+      { op: 'copy', environmentId: staging, name: indexOf(staging, 'API_KEY_BACKUP') },
+    ]);
+
+    expect((await approve(ask.id, 0, sealing(step0))).status).toBe(200);
+    expect(
+      Object.fromEntries((await secrets(production)).map(s => [s.name, s.currentVersion])),
+    ).toEqual({
+      [indexOf(production, 'API_KEY')]: 1,
+      [indexOf(production, 'PROD_API_KEY')]: 1,
+    });
+    expect(
+      Object.fromEntries((await secrets(staging)).map(s => [s.name, s.currentVersion])),
+    ).toEqual({
+      [indexOf(staging, 'API_KEY')]: 2,
+      [indexOf(staging, 'API_KEY_BACKUP')]: 1,
+      [indexOf(staging, 'SHARED')]: 1,
+    });
+
+    // Approve step 1: writes both copies/moves and bins SHARED atomically.
+    const step1 = (await read(ask.id)).steps[1] as Step;
+    expect((await approve(ask.id, 1, sealing(step1))).status).toBe(200);
+    const stagingAfter = await secrets(staging);
+    expect(stagingAfter.find(s => s.name === indexOf(staging, 'SHARED'))).toMatchObject({
+      currentVersion: null,
+      latestVersion: 1,
+    });
+    expect(
+      Object.fromEntries((await secrets(production)).map(s => [s.name, s.currentVersion])),
+    ).toMatchObject({
+      [indexOf(production, 'SHARED_COPY')]: 1,
+      [indexOf(production, 'SHARED_MOVED')]: 1,
+    });
+
+    // Source moved to bin is restorable from the bin.
+    expect(
+      await call(
+        w,
+        'POST',
+        `/environments/${staging}/secrets/${indexOf(staging, 'SHARED')}/rollback`,
+        owner,
+        { version: 1, fromBin: true },
+      ),
+    ).toMatchObject({ status: 200, body: { currentVersion: 1 } });
+
+    expect(
+      actions(world)
+        .filter(({ action }) => action.startsWith('secret.'))
+        .slice(-4),
+    ).toEqual([
+      { action: 'secret.write', actor: 'owner', detail: null },
+      { action: 'secret.write', actor: 'owner', detail: null },
+      { action: 'secret.delete', actor: 'owner', detail: null },
+      { action: 'secret.rollback', actor: 'owner', detail: 'from the bin' },
+    ]);
+  });
+
+  it('enforces strict overwrite at creation and approval', async () => {
+    const world = await setup();
+    const { w, owner, staging, production, send, asked, approve, read, sealing, secrets, write } =
+      world;
+    await write(staging, 'SRC', 1);
+    await write(production, 'LIVE', 1);
+    await write(production, 'BINNED', 1);
+    await ok(
+      w,
+      'DELETE',
+      `/environments/${production}/secrets/${indexOf(production, 'BINNED')}`,
+      owner,
+    );
+
+    // overwrite: false refused on live dest; overwrite: true refused on missing or binned dest.
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [copyOrMoveItem('copy', staging, 'SRC', production, 'LIVE', false)],
+        },
+      ]),
+    ).toMatchObject({
+      status: 409,
+      body: { code: 'AlreadyExistsError', message: expect.stringContaining('"overwrite": true') },
+    });
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [copyOrMoveItem('copy', staging, 'SRC', production, 'MISSING', true)],
+        },
+      ]),
+    ).toMatchObject({
+      status: 404,
+      body: { code: 'NotFoundError', message: expect.stringContaining('overwrite') },
+    });
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [copyOrMoveItem('copy', staging, 'SRC', production, 'BINNED', true)],
+        },
+      ]),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+
+    // overwrite: true succeeds on live dest; overwrite: false revives binned dest at latestVersion + 1.
+    const ask = await asked([
+      {
+        type: 'secrets',
+        items: [
+          copyOrMoveItem('copy', staging, 'SRC', production, 'LIVE', true),
+          copyOrMoveItem('copy', staging, 'SRC', production, 'BINNED', false),
+        ],
+      },
+    ]);
+    const step = (await read(ask.id)).steps[0] as Step;
+    expect(step.items).toMatchObject([
+      { name: indexOf(production, 'LIVE'), nextVersion: 2, overwrite: true, isUnavailable: false },
+      {
+        name: indexOf(production, 'BINNED'),
+        nextVersion: 2,
+        overwrite: false,
+        isUnavailable: false,
+      },
+    ]);
+    expect((await approve(ask.id, 0, sealing(step))).status).toBe(200);
+    expect(
+      Object.fromEntries((await secrets(production)).map(s => [s.name, s.currentVersion])),
+    ).toEqual({
+      [indexOf(production, 'LIVE')]: 2,
+      [indexOf(production, 'BINNED')]: 2,
+    });
+
+    // If dest becomes live while pending (overwrite: false) -> unavailable + AlreadyExistsError on approve.
+    const pendingNoOverwrite = await asked([
+      {
+        type: 'secrets',
+        items: [copyOrMoveItem('copy', staging, 'SRC', production, 'BECAME_LIVE', false)],
+      },
+    ]);
+    const beforeLive = (await read(pendingNoOverwrite.id)).steps[0] as Step;
+    await write(production, 'BECAME_LIVE', 1);
+    expect((await read(pendingNoOverwrite.id)).steps[0]).toMatchObject({
+      canOnlyReject: true,
+      items: [{ isUnavailable: true }],
+    });
+    expect(await approve(pendingNoOverwrite.id, 0, sealing(beforeLive))).toMatchObject({
+      status: 409,
+      body: { code: 'AlreadyExistsError' },
+    });
+
+    // If dest is deleted while pending (overwrite: true) -> unavailable + StepNotApprovableError on approve.
+    const pendingOverwrite = await asked([
+      {
+        type: 'secrets',
+        items: [copyOrMoveItem('copy', staging, 'SRC', production, 'BECAME_LIVE', true)],
+      },
+    ]);
+    const beforeDelete = (await read(pendingOverwrite.id)).steps[0] as Step;
+    await ok(
+      w,
+      'DELETE',
+      `/environments/${production}/secrets/${indexOf(production, 'BECAME_LIVE')}`,
+      owner,
+    );
+    expect((await read(pendingOverwrite.id)).steps[0]).toMatchObject({
+      canOnlyReject: true,
+      items: [{ isUnavailable: true }],
+    });
+    expect(await approve(pendingOverwrite.id, 0, sealing(beforeDelete))).toMatchObject({
+      status: 409,
+      body: { code: 'StepNotApprovableError' },
+    });
+  });
+
+  it('refuses invalid copy/move combinations at ask creation', async () => {
+    const world = await setup();
+    const { w, owner, staging, production, send, creating, org, environment, write } = world;
+    await write(staging, 'A', 1);
+    await write(staging, 'B', 1);
+    await write(staging, 'BINNED_SRC', 1);
+    await ok(
+      w,
+      'DELETE',
+      `/environments/${staging}/secrets/${indexOf(staging, 'BINNED_SRC')}`,
+      owner,
+    );
+    const elsewhere = await environment('other/prod', await org('other'));
+    await write(elsewhere, 'A', 1);
+
+    // Self copy and self move.
+    for (const op of ['copy', 'move'] as const) {
+      expect(
+        await send([
+          { type: 'secrets', items: [copyOrMoveItem(op, staging, 'A', staging, 'A', true)] },
+        ]),
+      ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+    }
+
+    // Source equals target of another item in the same step (delete, set, or chained copy).
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [
+            copyOrMoveItem('copy', staging, 'A', production, 'A'),
+            { op: 'delete', environmentId: staging, name: indexOf(staging, 'A') },
+          ],
+        },
+      ]),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [
+            copyOrMoveItem('copy', staging, 'A', staging, 'B', true),
+            copyOrMoveItem('copy', staging, 'B', production, 'C'),
+          ],
+        },
+      ]),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+
+    // Two moves from the same source in one step.
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [
+            copyOrMoveItem('move', staging, 'A', production, 'ONE'),
+            copyOrMoveItem('move', staging, 'A', production, 'TWO'),
+          ],
+        },
+      ]),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+
+    // Source in another org, missing secret, or binned secret.
+    expect(
+      await send([
+        { type: 'secrets', items: [copyOrMoveItem('copy', elsewhere, 'A', production, 'A')] },
+      ]),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+    expect(
+      await send([
+        { type: 'secrets', items: [copyOrMoveItem('copy', staging, 'MISSING', production, 'A')] },
+      ]),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+    expect(
+      await send([
+        {
+          type: 'secrets',
+          items: [copyOrMoveItem('copy', staging, 'BINNED_SRC', production, 'A')],
+        },
+      ]),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+
+    // Source in an env created by an earlier step (cannot have an existing secret), or overwrite: true on new env.
+    const fresh = creating('app/fresh');
+    expect(
+      await send([
+        fresh.step,
+        {
+          type: 'secrets',
+          items: [copyOrMoveItem('copy', fresh.environmentId, 'A', staging, 'X')],
+        },
+      ]),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+    expect(
+      await send([
+        fresh.step,
+        {
+          type: 'secrets',
+          items: [copyOrMoveItem('copy', staging, 'A', fresh.environmentId, 'A', true)],
+        },
+      ]),
+    ).toMatchObject({ status: 404, body: { code: 'NotFoundError' } });
+  });
+
+  it('waits on earlier create (dest) and restore (source or dest) steps', async () => {
+    const world = await setup();
+    const {
+      w,
+      owner,
+      staging,
+      production,
+      asked,
+      approve,
+      read,
+      creating,
+      keyPairs,
+      sealing,
+      secrets,
+      write,
+    } = world;
+    await write(staging, 'FROM_BIN', 1);
+    await ok(w, 'DELETE', `/environments/${staging}`, owner);
+    const preview = creating('app/preview-dest');
+
+    const ask = await asked([
+      { type: 'environments', items: [{ op: 'restore', environmentId: staging }] },
+      preview.step,
+      {
+        type: 'secrets',
+        items: [
+          copyOrMoveItem('move', staging, 'FROM_BIN', preview.environmentId, 'IN_PREVIEW'),
+          copyOrMoveItem('copy', staging, 'FROM_BIN', production, 'IN_PROD'),
+        ],
+      },
+    ]);
+
+    const initialStep2 = (await read(ask.id)).steps[2] as Step;
+    expect(initialStep2).toMatchObject({
+      waitsFor: [0, 1],
+      canOnlyReject: false,
+      items: [
+        {
+          item: 0,
+          waitsFor: [0, 1],
+          isUnavailable: false,
+          nextVersion: null,
+          sourceCurrentVersion: null,
+        },
+        {
+          item: 1,
+          waitsFor: [0],
+          isUnavailable: false,
+          nextVersion: 1,
+          sourceCurrentVersion: null,
+        },
+      ],
+    });
+
+    expect((await approve(ask.id, 0, keyPairs())).status).toBe(200);
+    expect((await read(ask.id)).steps[2]).toMatchObject({
+      waitsFor: [1],
+      items: [
+        { item: 0, waitsFor: [1], isUnavailable: false, sourceCurrentVersion: 1 },
+        { item: 1, waitsFor: [], isUnavailable: false, sourceCurrentVersion: 1 },
+      ],
+    });
+
+    expect((await approve(ask.id, 1, keyPairs(preview.environmentId))).status).toBe(200);
+    const readyStep2 = (await read(ask.id)).steps[2] as Step;
+    expect(readyStep2).toMatchObject({
+      waitsFor: [],
+      canOnlyReject: false,
+      items: [
+        { item: 0, nextVersion: 1, sourceCurrentVersion: 1 },
+        { item: 1, nextVersion: 1, sourceCurrentVersion: 1 },
+      ],
+    });
+    expect((await approve(ask.id, 2, sealing(readyStep2))).status).toBe(200);
+    expect(await secrets(preview.environmentId)).toMatchObject([
+      { name: indexOf(preview.environmentId, 'IN_PREVIEW'), currentVersion: 1 },
+    ]);
+    expect(await secrets(production)).toMatchObject([
+      { name: indexOf(production, 'IN_PROD'), currentVersion: 1 },
+    ]);
+    expect(await secrets(staging)).toMatchObject([
+      { name: indexOf(staging, 'FROM_BIN'), currentVersion: null },
+    ]);
+  });
+
+  it('skips copy/move items cleanly without touching source or destination', async () => {
+    const world = await setup();
+    const { staging, production, asked, approve, read, sealing, secrets, write } = world;
+    await write(staging, 'SKIP_SRC', 1);
+    await write(staging, 'KEEP_SRC', 1);
+
+    const ask = await asked([
+      {
+        type: 'secrets',
+        items: [
+          copyOrMoveItem('move', staging, 'SKIP_SRC', production, 'SKIP_DEST'),
+          copyOrMoveItem('copy', staging, 'KEEP_SRC', production, 'KEEP_DEST'),
+        ],
+      },
+    ]);
+    // Make skipped item's dest live before approval: skipping it must still let kept item succeed.
+    await write(production, 'SKIP_DEST', 1);
+    const shown = (await read(ask.id)).steps[0] as Step;
+    expect(shown.items).toMatchObject([
+      { item: 0, isUnavailable: true },
+      { item: 1, isUnavailable: false },
+    ]);
+    expect(
+      await approve(ask.id, 0, { ...sealing(shown, [0]), skipped: [{ item: 0 }] }),
+    ).toMatchObject({ status: 200 });
+
+    // SKIP_SRC is still live (not moved to bin), KEEP_DEST was written.
+    expect(
+      Object.fromEntries((await secrets(staging)).map(s => [s.name, s.currentVersion])),
+    ).toEqual({
+      [indexOf(staging, 'SKIP_SRC')]: 1,
+      [indexOf(staging, 'KEEP_SRC')]: 1,
+    });
+    expect(
+      Object.fromEntries((await secrets(production)).map(s => [s.name, s.currentVersion])),
+    ).toEqual({
+      [indexOf(production, 'SKIP_DEST')]: 1,
+      [indexOf(production, 'KEEP_DEST')]: 1,
+    });
+  });
+
+  it('validates sourceVersion and handles concurrent source, destination, and overwrite races atomically', async () => {
+    const world = await setup();
+    const {
+      w,
+      staging,
+      production,
+      login,
+      asked,
+      approve,
+      read,
+      sealing,
+      secrets,
+      write,
+      serviceAccount,
+    } = world;
+    await write(staging, 'SRC', 1);
+    await write(production, 'DEST_LIVE', 1);
+
+    const ask = await asked([
+      {
+        type: 'secrets',
+        items: [
+          copyOrMoveItem('move', staging, 'SRC', production, 'DEST_NEW', false),
+          copyOrMoveItem('copy', staging, 'SRC', production, 'DEST_LIVE', true),
+        ],
+      },
+    ]);
+    const shown = (await read(ask.id)).steps[0] as Step;
+
+    // Missing sourceVersion on copy/move is refused.
+    expect(
+      await approve(ask.id, 0, {
+        type: 'secrets',
+        values: sealing(shown).values.map(({ sourceVersion: _, ...rest }) => rest),
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+
+    // Non-owner / key cannot approve.
+    const key = await serviceAccount([production]);
+    for (const headers of [login.headers, key.headers]) {
+      expect(await approve(ask.id, 0, sealing(shown), headers)).toMatchObject({
+        status: 403,
+        body: { code: 'OwnerRequiredError' },
+      });
+    }
+
+    // Passing sourceVersion on a non-copy/move op is refused.
+    const genAsk = await asked([
+      {
+        type: 'secrets',
+        items: [
+          {
+            op: 'generate',
+            environmentId: staging,
+            name: indexOf(staging, 'GEN'),
+            sealedName: sealedOf('GEN'),
+          },
+        ],
+      },
+    ]);
+    const genStep = (await read(genAsk.id)).steps[0] as Step;
+    expect(
+      await approve(genAsk.id, 0, {
+        type: 'secrets',
+        values: [{ ...sealing(genStep).values[0], sourceVersion: 1 }],
+      }),
+    ).toMatchObject({ status: 400, body: { code: 'InvalidRequestError' } });
+
+    // Race 1: source secret advances between read and batch -> VersionConflictError, nothing written.
+    w.beforeStatement(/UPDATE ask_step\s+SET status = 'approved'/, () => {
+      w.sqlite
+        .prepare(
+          'UPDATE secret SET current_version = 2, latest_version = 2 WHERE environment_id = ? AND name = ?',
+        )
+        .run(staging, indexOf(staging, 'SRC'));
+    });
+    expect(await approve(ask.id, 0, sealing(shown))).toMatchObject({
+      status: 409,
+      body: { code: 'VersionConflictError', latestVersion: 2 },
+    });
+    expect(await secrets(production)).toHaveLength(1);
+    expect((await read(ask.id)).steps[0]).toMatchObject({ status: 'pending' });
+
+    // Race 2: dest version advances on overwrite: true between read and batch -> VersionConflictError.
+    const shownV2 = (await read(ask.id)).steps[0] as Step;
+    w.beforeStatement(/UPDATE ask_step\s+SET status = 'approved'/, () => {
+      w.sqlite
+        .prepare(
+          'UPDATE secret SET current_version = 2, latest_version = 2 WHERE environment_id = ? AND name = ?',
+        )
+        .run(production, indexOf(production, 'DEST_LIVE'));
+    });
+    expect(await approve(ask.id, 0, sealing(shownV2))).toMatchObject({
+      status: 409,
+      body: { code: 'VersionConflictError', latestVersion: 2 },
+    });
+    expect(await secrets(production)).toHaveLength(1);
+
+    // Race 3: dest becomes live between read and batch when overwrite: false -> AlreadyExistsError.
+    const shownV3 = (await read(ask.id)).steps[0] as Step;
+    w.beforeStatement(/UPDATE ask_step\s+SET status = 'approved'/, () => {
+      const ownerJson = JSON.stringify({ kind: 'owner', id: world.accountId, name: 'Test owner' });
+      w.sqlite
+        .prepare(
+          `INSERT INTO secret
+             (environment_id, name, sealed_name, current_version, latest_version, updated_at, updated_by, write_id)
+           VALUES (?, ?, ?, 1, 1, 0, ?, 'raced')`,
+        )
+        .run(production, indexOf(production, 'DEST_NEW'), sealedOf('DEST_NEW'), ownerJson);
+    });
+    expect(await approve(ask.id, 0, sealing(shownV3))).toMatchObject({
+      status: 409,
+      body: { code: 'AlreadyExistsError' },
+    });
+    // Source stays live; step stays pending.
+    expect(await secrets(staging)).toMatchObject([
+      { name: indexOf(staging, 'SRC'), currentVersion: 2 },
+    ]);
+    expect((await read(ask.id)).steps[0]).toMatchObject({ status: 'pending' });
   });
 });

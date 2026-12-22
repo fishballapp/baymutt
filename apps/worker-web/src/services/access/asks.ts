@@ -1,6 +1,6 @@
 // Asks: what `baymutt ask` makes. A CLI login asks the owner for anything in one org at once: a
 // reason and ordered steps (create, delete or restore environments; a new key that reads; a change
-// to a key it asked for; values to set, paste, generate, delete, roll back or restore). The owner
+// to a key it asked for; values to set, paste, generate, copy, move, delete, roll back or restore). The owner
 // approves or rejects each step, and may skip individual items; nothing a kept item names happens before, but for a change that
 // only gives access back. Owns `ask`, `ask_step` and `ask_item`.
 import {
@@ -58,6 +58,10 @@ type NewItem = {
   readonly sealedHint: string | null;
   readonly version: number | null;
   readonly proposedValue: string | null;
+  readonly sourceEnvironmentId: string | null;
+  readonly sourceSecretName: string | null;
+  readonly sourceSecretSealedName: string | null;
+  readonly overwrite: number | null;
 };
 
 type NewStep = NewAsk['steps'][number];
@@ -70,6 +74,10 @@ const blankItem = {
   sealedHint: null,
   version: null,
   proposedValue: null,
+  sourceEnvironmentId: null,
+  sourceSecretName: null,
+  sourceSecretSealedName: null,
+  overwrite: null,
 };
 
 /** A step's items as rows, in the order the step lists them. */
@@ -129,6 +137,14 @@ const itemsOf = (step: NewStep, stepPosition: number): ReadonlyArray<NewItem> =>
         ...('sealedHint' in item ? { sealedHint: item.sealedHint ?? null } : {}),
         ...('version' in item ? { version: item.version } : {}),
         ...('value' in item ? { proposedValue: item.value } : {}),
+        ...(item.op === 'copy' || item.op === 'move'
+          ? {
+              sourceEnvironmentId: item.sourceEnvironmentId,
+              sourceSecretName: item.sourceName,
+              sourceSecretSealedName: item.sourceSealedName,
+              overwrite: item.overwrite ? 1 : 0,
+            }
+          : {}),
       }));
   }
 };
@@ -362,6 +378,24 @@ export const asks = ({
     return null;
   };
 
+  /** Why a kept `copy`/`move` item cannot land because its destination now exists live. */
+  const overwriteConflict = (keptItems: ReadonlyArray<ItemRow>) => {
+    const blocked = keptItems.find(
+      item =>
+        (item.op === 'copy' || item.op === 'move') &&
+        item.overwrite === 0 &&
+        item.hasEnvironment === 1 &&
+        item.isEnvironmentDeleted === 0 &&
+        item.hasSecret === 1 &&
+        item.currentVersion !== null,
+    );
+    if (blocked === undefined) return null;
+    return new AlreadyExistsError({
+      message:
+        'A live secret by this name already exists in the destination environment. Pass `"overwrite": true` to replace it.',
+    });
+  };
+
   /** Why an approval's batch did not take, read again after it. */
   const failure = Effect.fnUntraced(function* (
     actor: ActorIdentity,
@@ -378,6 +412,10 @@ export const asks = ({
     const step = ask.steps[index];
     if (step === undefined) return yield* Effect.die(`ask ${id} lost step ${index}`);
     if (step.status !== 'pending') return yield* answered(step);
+    if (answer.type === 'secrets') {
+      const conflict = overwriteConflict(keptItems);
+      if (conflict !== null) return yield* conflict;
+    }
     const blocked = notApprovable(step, skippedSet);
     if (blocked !== null) return yield* blocked;
     if (answer.type === 'environments') {
@@ -387,8 +425,22 @@ export const asks = ({
     if (answer.type === 'secrets' && step.type === 'secrets') {
       for (const value of answer.values) {
         const item = step.items.find(entry => entry.item === value.item);
-        if (item !== undefined && 'nextVersion' in item && item.nextVersion !== value.version) {
+        if (
+          item !== undefined &&
+          'nextVersion' in item &&
+          (item.nextVersion !== value.version || item.keyVersion !== value.keyVersion)
+        ) {
           return yield* yield* writes.conflict(item);
+        }
+        if (
+          item !== undefined &&
+          (item.op === 'copy' || item.op === 'move') &&
+          item.sourceCurrentVersion !== value.sourceVersion
+        ) {
+          return yield* yield* writes.conflict({
+            environmentId: item.sourceEnvironmentId,
+            name: item.sourceName,
+          });
         }
       }
     }
@@ -445,34 +497,64 @@ export const asks = ({
       }
 
       const creates = items.filter(item => item.op === 'create');
+      const environmentIds = [
+        ...new Set(
+          items.flatMap(item =>
+            item.sourceEnvironmentId === null
+              ? [item.environmentId]
+              : [item.environmentId, item.sourceEnvironmentId],
+          ),
+        ),
+      ];
       const environments = yield* environmentRows({
-        ids: JSON.stringify([...new Set(items.map(item => item.environmentId))]),
+        ids: JSON.stringify(environmentIds),
         orgId: ask.orgId,
         names: JSON.stringify(creates.map(item => item.environmentName)),
       }).pipe(Effect.orDie);
       /** An environment of the ask's org, as it is now. */
       const inOrg = (environmentId: string) =>
         environments.find(row => row.id === environmentId && row.orgId === ask.orgId);
-      /** Whether an earlier step creates or restores it, which leaves it live once approved. */
-      const isBrought = (environmentId: string, before: number) =>
+      /** Whether an earlier step creates it. */
+      const isCreated = (environmentId: string, before: number) =>
+        items.some(
+          item =>
+            item.stepPosition < before &&
+            item.environmentId === environmentId &&
+            item.secretName === null &&
+            item.op === 'create',
+        );
+      /** Whether an earlier step restores it from the bin. */
+      const isRestored = (environmentId: string, before: number) =>
         items.some(
           item =>
             item.stepPosition < before &&
             item.environmentId === environmentId &&
             // A secret's restore names an environment too, and brings none back.
             item.secretName === null &&
-            (item.op === 'create' || item.op === 'restore'),
+            item.op === 'restore',
         );
+      /** Whether an earlier step creates or restores it, which leaves it live once approved. */
+      const isBrought = (environmentId: string, before: number) =>
+        isCreated(environmentId, before) || isRestored(environmentId, before);
 
-      const slotsNamed = items.filter(
-        item => item.op === 'delete' || item.op === 'restore' || item.op === 'rollback',
-      );
+      const slotsNamed = items.flatMap(item => {
+        if (item.op === 'delete' || item.op === 'restore' || item.op === 'rollback') {
+          return [[item.environmentId, item.secretName] as const];
+        }
+        if (item.op === 'copy' || item.op === 'move') {
+          return [
+            [item.environmentId, item.secretName] as const,
+            [item.sourceEnvironmentId, item.sourceSecretName] as const,
+          ];
+        }
+        return [];
+      });
       const [secrets, versions] = yield* Effect.all(
         [
-          secretRows(JSON.stringify(slotsNamed.map(item => [item.environmentId, item.secretName]))),
+          secretRows(JSON.stringify(slotsNamed)),
           versionRows(
             JSON.stringify(
-              slotsNamed
+              items
                 .filter(item => item.op === 'rollback')
                 .map(item => [item.environmentId, item.secretName, item.version]),
             ),
@@ -495,6 +577,8 @@ export const asks = ({
               : `steps[${index}]: a step names each environment once.`,
           );
         }
+        const targetSlots = new Set(named);
+        const moveSources = new Set<string>();
         for (const item of own) {
           const environment = inOrg(item.environmentId);
           if (item.op === 'create') {
@@ -548,6 +632,74 @@ export const asks = ({
             continue;
           }
           if (item.op === 'give-back') continue;
+          if (item.op === 'copy' || item.op === 'move') {
+            const sourceEnvironmentId = item.sourceEnvironmentId;
+            const sourceSecretName = item.sourceSecretName;
+            if (
+              sourceEnvironmentId === null ||
+              sourceSecretName === null ||
+              item.overwrite === null
+            ) {
+              return yield* invalid(`${item.path}: a ${item.op} item must name its source secret.`);
+            }
+            if (
+              sourceEnvironmentId === item.environmentId &&
+              sourceSecretName === item.secretName
+            ) {
+              return yield* invalid(`${item.path}: cannot ${item.op} a secret onto itself.`);
+            }
+            const sourceSlot = `${sourceEnvironmentId}\u0000${sourceSecretName}`;
+            if (targetSlots.has(sourceSlot)) {
+              return yield* invalid(
+                `${item.path}: a step cannot ${item.op} from a secret that another item in the same step modifies.`,
+              );
+            }
+            if (item.op === 'move') {
+              if (moveSources.has(sourceSlot)) {
+                return yield* invalid(
+                  `${item.path}: a step can move a secret only once. Use \`copy\` for additional destinations.`,
+                );
+              }
+              moveSources.add(sourceSlot);
+            }
+            if (environment?.isDeleted !== 0 && !isBrought(item.environmentId, index)) {
+              return yield* new NotFoundError({
+                message: `${item.path}: no live environment of ${org.slug} has this id, and no earlier step creates or restores it. List them with \`baymutt env list\`.`,
+              });
+            }
+            const sourceEnvironment = inOrg(sourceEnvironmentId);
+            if (sourceEnvironment?.isDeleted !== 0 && !isRestored(sourceEnvironmentId, index)) {
+              return yield* new NotFoundError({
+                message: `${item.path}: no live environment of ${org.slug} has this source id, and no earlier step restores it. List them with \`baymutt env list\`.`,
+              });
+            }
+            const sourceSecret = secrets.find(
+              row => row.environmentId === sourceEnvironmentId && row.name === sourceSecretName,
+            );
+            if (sourceSecret === undefined || sourceSecret.currentVersion === null) {
+              return yield* new NotFoundError({
+                message: `${item.path}: the source environment has no live secret by this name to ${item.op}. List them with \`baymutt secret list <environment>\`.`,
+              });
+            }
+            const destSecret = secrets.find(
+              row => row.environmentId === item.environmentId && row.name === item.secretName,
+            );
+            const isDestLive =
+              !isCreated(item.environmentId, index) &&
+              destSecret !== undefined &&
+              destSecret.currentVersion !== null;
+            if (item.overwrite === 0 && isDestLive) {
+              return yield* new AlreadyExistsError({
+                message: `${item.path}: a live secret by this name already exists in the destination environment. Pass \`"overwrite": true\` to replace it.`,
+              });
+            }
+            if (item.overwrite === 1 && !isDestLive) {
+              return yield* new NotFoundError({
+                message: `${item.path}: no live secret by this name exists in the destination environment to overwrite. Omit \`overwrite\` or set it to \`false\`.`,
+              });
+            }
+            continue;
+          }
           if (environment?.isDeleted !== 0 && !isBrought(item.environmentId, index)) {
             return yield* new NotFoundError({
               message: `${item.path}: no live environment of ${org.slug} has this id, and no earlier step creates or restores it. List them with \`baymutt env list\`.`,
@@ -695,12 +847,15 @@ export const asks = ({
         sql`INSERT OR IGNORE INTO ask_item
               (ask_id, step_position, position, op, environment_id, environment_name,
                environment_sealed_name, secret_name, secret_sealed_name, sealed_hint, version,
-               proposed_value)
+               proposed_value, source_environment_id, source_secret_name,
+               source_secret_sealed_name, overwrite)
             SELECT ${ask.id}, ${field('stepPosition')}, ${field('position')}, ${field('op')},
               ${field('environmentId')}, ${field('environmentName')},
               ${field('environmentSealedName')}, ${field('secretName')},
               ${field('secretSealedName')}, ${field('sealedHint')}, ${field('version')},
-              ${field('proposedValue')}
+              ${field('proposedValue')}, ${field('sourceEnvironmentId')},
+              ${field('sourceSecretName')}, ${field('sourceSecretSealedName')},
+              ${field('overwrite')}
             FROM ${rows} WHERE ${made}`;
       const giveBacks = ask.steps.flatMap((step, position) =>
         isGiveBackOnly(step) && step.type === 'change'
@@ -824,9 +979,13 @@ export const asks = ({
         return yield* new InvalidRequestError({ message: skippedValidationError });
       }
       const skippedSet = new Set(skipped.map(entry => entry.item));
+      const keptItems = stepItems.filter(item => !skippedSet.has(item.position));
+      if (answer.type === 'secrets') {
+        const conflict = overwriteConflict(keptItems);
+        if (conflict !== null) return yield* conflict;
+      }
       const blocked = notApprovable(step, skippedSet);
       if (blocked !== null) return yield* blocked;
-      const keptItems = stepItems.filter(item => !skippedSet.has(item.position));
       const hasRemainingEffect =
         keptItems.length > 0 || (answer.type === 'change' && answer.expiresAt !== undefined);
       if (!hasRemainingEffect) {
