@@ -1,6 +1,6 @@
 // The asks area's steps: what `baymutt ask` sends, answered on the ask page step by step, and
 // each approval checked from the terminal (`ask wait`) and from what it made.
-import type { Page } from '@playwright/test';
+import type { BrowserContext, Page } from '@playwright/test';
 import {
   check,
   d1,
@@ -201,7 +201,9 @@ const setUpTheWorker = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) =>
   await page.getByRole('heading', { name: 'Ask answered' }).waitFor();
   check(
     'once every step is answered, the ask says so with each step’s result',
-    (await page.locator('.outline-word').allInnerTexts()).join(',') === 'created,rejected,approved',
+    (await page.locator('.outline-word').allInnerTexts()).join(',') ===
+      'created,rejected,approved' &&
+      (await page.getByRole('button', { name: 'Keep tab open' }).count()) === 0,
   );
   await shoot(page, 'p07-ask-answered');
 
@@ -786,11 +788,128 @@ const copyAndMove = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
   );
 };
 
+const AUTO_CLOSE_MS = 10_000;
+
+/** Opens `url` in a fresh tab with a single history entry (`history.length === 1`), as a terminal link does. */
+const openFreshTab = async (context: BrowserContext, url: string) => {
+  const tab = await context.newPage();
+  await tab.evaluate(target => {
+    window.location.replace(target);
+  }, url);
+  return tab;
+};
+
+/**
+ * Auto-closing the answered screen on a tab opened straight to an ask: closes after 10 seconds,
+ * cancels when navigating away or pressing Keep tab open, and stays open when revisiting an answered ask.
+ */
+const autoClose = async ({ context, laptop }: Pick<Run, 'context' | 'laptop'>) => {
+  await context.clock.install();
+  const makeAsk = (reason: string) =>
+    sendAsk(laptop, {
+      reason,
+      steps: [
+        {
+          type: 'secrets',
+          items: [
+            {
+              op: 'generate',
+              environment: 'acme/worker/partial-keep',
+              name: 'PARTIAL_KEEP_KEY',
+            },
+          ],
+        },
+      ],
+    });
+
+  // 1. Fresh tab opened straight to the ask closes itself 10 seconds after approval.
+  const first = makeAsk('rotate the partial worker key');
+  const closingTab = await openFreshTab(context, first.url);
+  try {
+    await closingTab.getByRole('button', { name: 'Approve secret change' }).click();
+    await closingTab.getByRole('heading', { name: 'Ask answered' }).waitFor();
+    await closingTab.getByRole('button', { name: 'Keep tab open' }).waitFor();
+    // Freeze the countdown at the browser's own clock while taking desktop, phone and dark captures,
+    // then resume the shared context clock so later drive steps (Base UI popups/timers) keep ticking.
+    await context.clock.pauseAt(await closingTab.evaluate(() => Date.now()));
+    const countdownText = ((await closingTab.locator('.outcome .then').textContent()) ?? '').trim();
+    await shoot(closingTab, 'p19-ask-auto-close');
+    await shootPhone(closingTab, 'p19b-ask-auto-close-phone');
+    await closingTab.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+    await shoot(closingTab, 'p19c-ask-auto-close-dark');
+    await closingTab.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
+    await context.clock.resume();
+    await context.clock.fastForward(AUTO_CLOSE_MS / 2);
+    const isOpenBeforeDeadline = !closingTab.isClosed();
+    const closed = closingTab.waitForEvent('close', { timeout: 5_000 });
+    await context.clock.fastForward(AUTO_CLOSE_MS / 2 + 1_000);
+    await closed;
+    check(
+      'a fresh ask tab counts down and auto-closes 10 seconds after approval',
+      /^Closing this tab in (10|[1-9]) seconds?\.$/.test(countdownText) &&
+        isOpenBeforeDeadline &&
+        closingTab.isClosed(),
+    );
+  } finally {
+    await context.clock.resume();
+    if (!closingTab.isClosed()) await closingTab.close();
+  }
+
+  // 2. Navigating to another page cancels the 10-second auto-close.
+  const second = makeAsk('rotate the partial worker key again');
+  const navigatedTab = await openFreshTab(context, second.url);
+  try {
+    await navigatedTab.getByRole('button', { name: 'Approve secret change' }).click();
+    await navigatedTab.getByRole('button', { name: 'Keep tab open' }).waitFor();
+    await navigatedTab.getByRole('link', { name: 'All asks' }).click();
+    await navigatedTab.getByRole('heading', { name: 'Asks', exact: true }).waitFor();
+    await context.clock.fastForward(AUTO_CLOSE_MS + 5_000);
+    check(
+      'navigating away from the answered page cancels the 10-second auto-close',
+      !navigatedTab.isClosed() && navigatedTab.url() === `${WEB}/orgs/acme/asks`,
+    );
+  } finally {
+    if (!navigatedTab.isClosed()) await navigatedTab.close();
+  }
+
+  // 3. Keep tab open cancels in place, and opening an already-answered ask does not auto-close.
+  const third = makeAsk('rotate the partial worker key once more');
+  const keptTab = await openFreshTab(context, third.url);
+  try {
+    await keptTab.getByRole('button', { name: 'Approve secret change' }).click();
+    await keptTab.getByRole('button', { name: 'Keep tab open' }).click();
+    await keptTab.getByRole('button', { name: 'Keep tab open' }).waitFor({ state: 'detached' });
+    await context.clock.fastForward(AUTO_CLOSE_MS + 5_000);
+    check(
+      'Keep tab open cancels the auto-close in place',
+      !keptTab.isClosed() &&
+        (await keptTab.getByRole('heading', { name: 'Ask answered' }).count()) === 1,
+    );
+  } finally {
+    if (!keptTab.isClosed()) await keptTab.close();
+  }
+
+  const revisitTab = await openFreshTab(context, third.url);
+  try {
+    await revisitTab.getByRole('heading', { name: 'Ask answered' }).waitFor();
+    await context.clock.fastForward(AUTO_CLOSE_MS + 5_000);
+    check(
+      'reopening an already-answered ask does not auto-close',
+      !revisitTab.isClosed() &&
+        (await revisitTab.getByRole('button', { name: 'Keep tab open' }).count()) === 0,
+    );
+  } finally {
+    if (!revisitTab.isClosed()) await revisitTab.close();
+  }
+  // Re-sync the shared context clock to wall time so later drive checks see real timestamps.
+  await context.clock.setSystemTime(Date.now());
+};
+
 /**
  * Every step type approved and rejected on the ask page, and what the terminal then reads. Leaves
  * the agent key it made and the env that loads with it for later steps.
  */
-export const asks = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
+export const asks = async ({ context, laptop, page }: Pick<Run, 'context' | 'laptop' | 'page'>) => {
   await setUpTheWorker({ laptop, page });
   await rejectedDependency({ laptop, page });
   const { keyId, agentEnv } = await oneStep({ laptop, page });
@@ -802,6 +921,7 @@ export const asks = async ({ laptop, page }: Pick<Run, 'laptop' | 'page'>) => {
   await expired({ laptop, page });
   await skipItems({ laptop, page });
   await copyAndMove({ laptop, page });
+  await autoClose({ context, laptop });
   await page.goto(`${WEB}/orgs/acme/asks`);
   await page.getByText('No asks waiting').waitFor();
   check('with nothing waiting, Asks shows its empty state', true);

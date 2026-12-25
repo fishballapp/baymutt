@@ -50,6 +50,7 @@ const Pairing = ({ hash }: { readonly hash: string }) => {
   const [pairing, pair] = useAtom(pairAtom(request?.id ?? ''));
   const code = latest(useAtomValue(pairingCodeAtom(request?.publicKey ?? '')));
   const [expiresAt, setExpiresAt] = useState<number | null | undefined>(request?.expiresAt ?? null);
+  const [hasApprovedHere, setHasApprovedHere] = useState(false);
   const title = (() => {
     if (request === null) return 'This is not a login link';
     if (AsyncResult.isSuccess(pairing)) return `${request.name} is approved`;
@@ -70,6 +71,7 @@ const Pairing = ({ hash }: { readonly hash: string }) => {
     return (
       <Outcome
         title={title}
+        shouldAutoClose={hasApprovedHere}
         action={
           <Link to="/account" className={buttonClass({ size: 'lg' })}>
             See CLI logins
@@ -126,7 +128,9 @@ const Pairing = ({ hash }: { readonly hash: string }) => {
           isPending={pairing.waiting}
           pendingLabel="Approving…"
           onClick={() => {
-            if (expiresAt !== undefined) pair({ owner, request, expiresAt });
+            if (expiresAt === undefined) return;
+            setHasApprovedHere(true);
+            pair({ owner, request, expiresAt });
           }}
         >
           The codes match: approve it

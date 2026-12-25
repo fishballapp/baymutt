@@ -1526,6 +1526,19 @@ button.outline-item:hover,
 .outcome .btn {
   margin-top: 24px;
 }
+.outcome-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  margin-top: 24px;
+}
+.outcome .outcome-acts .btn {
+  margin-top: 0;
+}
+.outcome .then {
+  margin-top: 12px;
+}
 
 /* -------------------------------------------------------------- entry pages */
 /* `.entry` is 22rem outside, its 20 side padding included. Parts in order: brand, h1, lede,

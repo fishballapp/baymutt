@@ -31,7 +31,7 @@ const main = async (browser: Browser) => {
   const { context, page, recoveryKey } = await account.signUp({ browser });
   await environments.firstSecret({ context, page });
   const { laptop, production } = await approvals.pairing({ browser, page });
-  const { keyId } = await asks.asks({ laptop, page });
+  const { keyId } = await asks.asks({ context, laptop, page });
   await approvals.unopenedNames({ laptop, page, production });
   const { ci, ciEnv } = await approvals.ciKey({ laptop, page });
   await lists.keysPage({ ciEnv, keyId, laptop, page });

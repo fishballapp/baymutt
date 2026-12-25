@@ -27,7 +27,12 @@ import {
   thenOf,
   waitsOf,
 } from '../components/decision/ask-step.tsx';
-import { DecisionColumn, DecisionLoading, Outcome } from '../components/decision/frame.tsx';
+import {
+  DecisionColumn,
+  DecisionLoading,
+  Outcome,
+  OutcomeActions,
+} from '../components/decision/frame.tsx';
 import { ExactTime, Vouch } from '../components/decision/parts.tsx';
 import { useOwner } from '../components/gate.tsx';
 import { useOrg } from '../components/org-scope.tsx';
@@ -430,7 +435,13 @@ const OutlineWord = ({ step }: { readonly step: OpenedAskStep }) => {
   return null;
 };
 
-const AskDecision = ({ ask }: { readonly ask: OpenedAsk }) => {
+const AskDecision = ({
+  ask,
+  onFinished,
+}: {
+  readonly ask: OpenedAsk;
+  readonly onFinished: () => void;
+}) => {
   const [focus, setFocus] = useState<number | null>(null);
   const [drafts, setDrafts] = useState<ReadonlyMap<number, Draft>>(new Map());
   const [sentNotes, setSentNotes] = useState<ReadonlyMap<number, string>>(new Map());
@@ -456,6 +467,10 @@ const AskDecision = ({ ask }: { readonly ask: OpenedAsk }) => {
     setSentNotes(new Map(sentNotes).set(step.index, note));
     if (sentReasons.size > 0) {
       setSentItemNotes(new Map(sentItemNotes).set(step.index, sentReasons));
+    }
+    if (!answered.steps.some(({ status }) => status === 'pending')) {
+      onFinished();
+      return;
     }
     const after = ask.steps.map(each => {
       const fresh = answered.steps[each.index];
@@ -564,28 +579,31 @@ const Results = ({ ask }: { readonly ask: OpenedAsk }) => (
   </ol>
 );
 
-const SeeAsks = () => (
+const AllAsks = () => (
   <Link
     to="/orgs/$slug/asks"
     params={{ slug: useOrg().slug }}
     className={buttonClass({ size: 'lg' })}
   >
-    See asks
+    All asks
   </Link>
 );
 
 /** The ask once no step waits: answered, expired, or withdrawn by the agent. */
-const answeredScreen = (ask: OpenedAsk): { readonly title: string; readonly body: ReactNode } => {
+const answeredScreen = (
+  ask: OpenedAsk,
+  { shouldAutoClose }: { readonly shouldAutoClose: boolean },
+): { readonly title: string; readonly body: ReactNode } => {
   const unanswered = (status: OpenedAskStep['status']) =>
     ask.steps.filter(step => step.status === status).map(({ index }) => index);
-  const outcome = (title: string, sentence: ReactNode) => ({
+  const outcome = (title: string, sentence: ReactNode, isAutoCloseable = false) => ({
     title,
     body: (
       <DecisionColumn isOutcome>
         <h1>{title}</h1>
         <p>{sentence}</p>
         <Results ask={ask} />
-        <SeeAsks />
+        <OutcomeActions action={<AllAsks />} shouldAutoClose={shouldAutoClose && isAutoCloseable} />
       </DecisionColumn>
     ),
   });
@@ -630,11 +648,13 @@ const answeredScreen = (ask: OpenedAsk): { readonly title: string; readonly body
   return outcome(
     'Ask answered',
     `${ask.maker.name} can see your decisions. Each approved step has taken effect.`,
+    true,
   );
 };
 
 export const AskPage = ({ id }: { readonly id: string }) => {
   const org = useOrg();
+  const [hasFinishedHere, setHasFinishedHere] = useState(false);
   const state = askState(
     useAtomValue(askAtom(useOwner())(id)),
     ({ org: { id: orgId } }) => orgId === org.id,
@@ -646,7 +666,7 @@ export const AskPage = ({ id }: { readonly id: string }) => {
       return {
         title,
         body: (
-          <Outcome title={title} tone="danger" action={<SeeAsks />}>
+          <Outcome title={title} tone="danger" action={<AllAsks />}>
             {state.message}
           </Outcome>
         ),
@@ -657,21 +677,26 @@ export const AskPage = ({ id }: { readonly id: string }) => {
       return {
         title,
         body: (
-          <Outcome title={title} action={<SeeAsks />}>
+          <Outcome title={title} action={<AllAsks />}>
             Check the link, or ask the agent to send it again with <Code>baymutt ask</Code>.
           </Outcome>
         ),
       };
     }
     const ask = state.ask;
-    if (!ask.steps.some(({ status }) => status === 'pending')) return answeredScreen(ask);
+    if (!ask.steps.some(({ status }) => status === 'pending')) {
+      return answeredScreen(ask, { shouldAutoClose: hasFinishedHere });
+    }
     const [only] = ask.steps;
     const title = (() => {
       if (ask.steps.length > 1 || only === undefined) return `Ask: ${ask.reason}`;
       if (only.type === 'access') return `New key: ${only.key.name}`;
       return stepTitle(only);
     })();
-    return { title, body: <AskDecision ask={ask} /> };
+    return {
+      title,
+      body: <AskDecision ask={ask} onFinished={() => setHasFinishedHere(true)} />,
+    };
   })();
   useTitle(screen.title, org.name);
   return screen.body;
