@@ -27,6 +27,7 @@ export default defineConfig(({ mode }) => {
       triggers: [triggers.scheduled({ schedule: '17 3 * * *' })],
       observability: {
         enabled: true,
+        issues: { enabled: true },
       },
       env: {
         ASSETS: bindings.assets(),
