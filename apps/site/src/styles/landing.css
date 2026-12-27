@@ -7,12 +7,18 @@
    One column below 60rem; from 60rem to 72rem the two columns tighten. */
 
 .l-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
   font-size: 17px;
   line-height: 1.55;
   /* The column every section's heading stands in, and the space after it: one edge for the hero's
      words, each section's text and the agent's acts. */
   --lead: 400px;
   --gutter: 64px;
+}
+.l-body > main {
+  flex: 1;
 }
 /* The parts below set their own `display`, which would win over the attribute. */
 .l-body [hidden] {
@@ -32,9 +38,14 @@
 
 /* ----------------------------------------------------- header, footer, type */
 .l-wrap {
+  width: 100%;
   max-width: 72rem;
   margin: 0 auto;
   padding: 0 48px;
+}
+.l-not-found {
+  padding-top: 96px;
+  padding-bottom: 64px;
 }
 .l-head {
   display: flex;
@@ -568,6 +579,10 @@
 @media (max-width: 59.99rem) {
   .l-wrap {
     padding: 0 20px;
+  }
+  .l-not-found {
+    padding-top: 48px;
+    padding-bottom: 48px;
   }
   .l-head {
     height: 60px;

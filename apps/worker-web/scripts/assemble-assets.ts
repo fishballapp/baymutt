@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Puts the landing page (@baymutt/site) and the dashboard (@baymutt/web) into dist/, the one
- * assets directory wrangler.jsonc serves. The landing's index.html is the page at /; the
- * dashboard's index.html becomes _shell.html, which src/index.ts serves for known dashboard
- * routes (src/dashboard-paths.ts) while unknown paths 404. _headers, which applies to
- * both, is this package's own.
+ * Puts the landing site (@baymutt/site) and the dashboard (@baymutt/web) into dist/, the one
+ * assets directory the Worker serves. The landing's index.html is the page at /, and its 404.html
+ * answers unmatched paths with HTTP 404; the dashboard's index.html becomes _shell.html, which
+ * src/index.ts serves for known dashboard routes (src/dashboard-paths.ts). _headers, which applies
+ * to both, is this package's own.
  *
  * Both builds must exist: `pnpm -F @baymutt/worker-web build` makes them first. `--allow-missing`
- * (for `wrangler dev`, which only needs the directory) assembles whatever is built.
+ * (for local dev, which only needs the directory) assembles whatever is built.
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
@@ -21,12 +21,20 @@ const isMissingAllowed = process.argv.includes('--allow-missing');
 const sources: readonly {
   name: string;
   dir: string;
+  requiredFiles: readonly string[];
   rename: Readonly<Record<string, string>>;
 }[] = [
-  { name: '@baymutt/site', dir: path.resolve(packageDir, '../site/dist'), rename: {} },
+  {
+    name: '@baymutt/site',
+    dir: path.resolve(packageDir, '../site/dist'),
+    // Static Assets silently falls back to invoking the Worker if 404.html is absent.
+    requiredFiles: ['index.html', '404.html'],
+    rename: {},
+  },
   {
     name: '@baymutt/web',
     dir: path.resolve(packageDir, '../web/dist'),
+    requiredFiles: ['index.html'],
     rename: { 'index.html': '_shell.html' },
   },
 ];
@@ -37,8 +45,9 @@ const filesUnder = (dir: string): string[] =>
     .map(entry => path.relative(dir, path.join(entry.parentPath, entry.name)));
 
 const built = sources.filter(source => {
-  if (existsSync(path.join(source.dir, 'index.html'))) return true;
-  const message = `${source.name} is not built (no ${path.relative(packageDir, source.dir)}/index.html). Run \`pnpm -F ${source.name} build\`.`;
+  const missingFile = source.requiredFiles.find(file => !existsSync(path.join(source.dir, file)));
+  if (missingFile === undefined) return true;
+  const message = `${source.name} is not built (no ${path.relative(packageDir, path.join(source.dir, missingFile))}). Run \`pnpm -F ${source.name} build\`.`;
   if (!isMissingAllowed) throw new Error(message);
   console.warn(`Skipping: ${message}`);
   return false;

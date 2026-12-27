@@ -16,12 +16,27 @@ export default defineConfig(({ mode }) => {
       ...(mode !== 'development' && mode !== 'test' && { domains: ['baymutt.fsh.ba'] }),
       workersDev: false,
       previewUrls: false,
-      // dist/ is the landing page (@baymutt/site) at / and the dashboard (@baymutt/web) with its
-      // index.html renamed _shell.html, assembled by scripts/assemble-assets.ts. /api/* runs the
-      // Worker first; unmatched paths reach the Worker too, which answers known dashboard routes
-      // (src/dashboard-paths.ts) with _shell.html through ASSETS and lets unknown paths 404.
+      // dist/ is the landing site (@baymutt/site: index.html at / and 404.html) and the dashboard
+      // (@baymutt/web) with its index.html renamed _shell.html, assembled by
+      // scripts/assemble-assets.ts. Only /api/* and top-level dashboard route prefixes invoke the
+      // Worker first; every other unknown path is answered directly by Static Assets with 404.html.
       assets: {
-        runWorkerFirst: ['/api/*'],
+        notFoundHandling: '404-page',
+        runWorkerFirst: [
+          '/api/*',
+          '/account',
+          '/account/',
+          '/orgs',
+          '/orgs/*',
+          '/pair',
+          '/pair/',
+          '/recover',
+          '/recover/',
+          '/signin',
+          '/signin/',
+          '/signup',
+          '/signup/',
+        ],
       },
       // Once a day: what has been in the bin for 30 days is removed for good (src/services/bin.ts).
       triggers: [triggers.scheduled({ schedule: '17 3 * * *' })],

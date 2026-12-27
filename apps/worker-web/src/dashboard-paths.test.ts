@@ -2,9 +2,28 @@ import { readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import cloudflareConfig from '../cloudflare.config.ts';
 import { DASHBOARD_ROUTE_PATTERNS, isDashboardPath } from './dashboard-paths.ts';
 
 const WEB_ROUTES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/src/routes');
+
+const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Matches Cloudflare Workers Static Assets `runWorkerFirst` glob semantics (case-sensitive). */
+const toRunWorkerFirstMatcher = (rule: string): RegExp =>
+  new RegExp(`^${rule.split('*').map(escapeRegex).join('.*')}$`);
+
+const readAssetsConfig = async () => {
+  const resolved =
+    typeof cloudflareConfig === 'function'
+      ? await cloudflareConfig({ isPreview: false, mode: 'production' })
+      : cloudflareConfig;
+  const assets = resolved.worker?.assets;
+  if (assets === undefined) {
+    throw new Error('cloudflare.config.ts must define worker.assets');
+  }
+  return assets;
+};
 
 /** Derives every normalized SPA route pattern declared under `apps/web/src/routes/`. */
 const routePatternsFromFiles = (): string[] => {
@@ -77,6 +96,51 @@ describe('isDashboardPath', () => {
       '/robots.txt',
     ]) {
       expect(isDashboardPath(pathname), pathname).toBe(false);
+    }
+  });
+});
+
+describe('cloudflare.config.ts assets.runWorkerFirst', () => {
+  it('enables 404-page handling and matches every lowercase dashboard route (bare and trailing slash)', async () => {
+    const assets = await readAssetsConfig();
+    expect(assets.notFoundHandling).toBe('404-page');
+    const matchers = (assets.runWorkerFirst ?? []).map(toRunWorkerFirstMatcher);
+
+    for (const pattern of DASHBOARD_ROUTE_PATTERNS) {
+      const bare = pattern.replaceAll('*', 'sample');
+      const withTrailingSlash = `${bare}/`;
+      expect(
+        matchers.some(matcher => matcher.test(bare)),
+        bare,
+      ).toBe(true);
+      expect(
+        matchers.some(matcher => matcher.test(withTrailingSlash)),
+        withTrailingSlash,
+      ).toBe(true);
+    }
+  });
+
+  it('matches /api/* and Better Auth routes in runWorkerFirst', async () => {
+    const assets = await readAssetsConfig();
+    const matchers = (assets.runWorkerFirst ?? []).map(toRunWorkerFirstMatcher);
+
+    for (const pathname of ['/api/health', '/api/auth/magic-link/verify', '/api/v1/orgs']) {
+      expect(
+        matchers.some(matcher => matcher.test(pathname)),
+        pathname,
+      ).toBe(true);
+    }
+  });
+
+  it('does not match unknown root paths so Static Assets answers them directly', async () => {
+    const assets = await readAssetsConfig();
+    const matchers = (assets.runWorkerFirst ?? []).map(toRunWorkerFirstMatcher);
+
+    for (const pathname of ['/.env', '/wp-config-sample.php', '/actuator/env', '/nope']) {
+      expect(
+        matchers.some(matcher => matcher.test(pathname)),
+        pathname,
+      ).toBe(false);
     }
   });
 });

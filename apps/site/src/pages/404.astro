@@ -1,0 +1,22 @@
+---
+import SiteFooter from '../components/SiteFooter.astro';
+import SiteHeader from '../components/SiteHeader.astro';
+import Layout from '../layouts/Layout.astro';
+---
+
+<Layout
+  title="Page not found · baymutt"
+  description="There is no page at this address on baymutt."
+  ogImageAlt="baymutt"
+  isIndexable={false}
+>
+  <SiteHeader />
+  <main class="l-wrap l-not-found">
+    <div class="missing">
+      <h1>No page here</h1>
+      <p>There is no page at this address.</p>
+      <a class="btn lg" href="/">Go to baymutt</a>
+    </div>
+  </main>
+  <SiteFooter />
+</Layout>
