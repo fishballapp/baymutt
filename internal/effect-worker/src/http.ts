@@ -31,12 +31,50 @@ const internalError = (cause: Cause.Cause<unknown>, annotations: Record<string, 
     ),
   );
 
+const HTTP_SCHEME_PREFIX = /^https?:\/\//iu;
+
+const splitRequestUrl = (
+  rawUrl: string,
+): { readonly pathname: string; readonly search: string } => {
+  if (HTTP_SCHEME_PREFIX.test(rawUrl)) {
+    try {
+      const parsed = new URL(rawUrl);
+      return { pathname: parsed.pathname, search: parsed.search };
+    } catch {
+      // Malformed absolute URLs fall through to raw path/query slicing below.
+    }
+  }
+  const hashIndex = rawUrl.indexOf('#');
+  const withoutHash = hashIndex === -1 ? rawUrl : rawUrl.slice(0, hashIndex);
+  const queryIndex = withoutHash.indexOf('?');
+  const rawPath = queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex);
+  const search = queryIndex === -1 ? '' : withoutHash.slice(queryIndex);
+  return {
+    pathname: rawPath.startsWith('/') ? rawPath : `/${rawPath}`,
+    search,
+  };
+};
+
+/**
+ * Extracts the pathname from an Effect `HttpServerRequest.url` without passing a relative target
+ * to `new URL(url, base)` (where leading `//` is parsed as a scheme-relative authority and `//`
+ * throws `TypeError: Invalid URL`).
+ */
+export const requestPathname = (rawUrl: string): string => splitRequestUrl(rawUrl).pathname;
+
+/**
+ * Parses query parameters from an Effect `HttpServerRequest.url` without passing a relative target
+ * to `new URL(url, base)`.
+ */
+export const requestSearchParams = (rawUrl: string): URLSearchParams =>
+  new URLSearchParams(splitRequestUrl(rawUrl).search);
+
 /** A server error's fault: its reason, its path and its underlying cause. Never its message: that
  * quotes the request URL, whose query can carry a secret (a magic-link token, an OAuth code). */
 const serverError = (reason: HttpServerError.HttpServerErrorReason) =>
   internalError(reason.cause === undefined ? Cause.empty : Cause.die(reason.cause), {
     reason: reason._tag,
-    path: new URL(reason.request.url, 'http://path.invalid').pathname,
+    path: requestPathname(reason.request.url),
   });
 
 /**
@@ -79,7 +117,11 @@ export const jsonBodies = (isApiPath: (path: string) => boolean) =>
     ) {
       const request = yield* HttpServerRequest.HttpServerRequest;
       const contentType = request.headers['content-type'];
-      if (!isApiPath(request.url) || contentType === undefined || contentType.includes('json')) {
+      if (
+        !isApiPath(requestPathname(request.url)) ||
+        contentType === undefined ||
+        contentType.includes('json')
+      ) {
         return yield* httpEffect;
       }
       const asJson = request.modify({

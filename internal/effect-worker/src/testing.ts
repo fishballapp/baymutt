@@ -304,15 +304,50 @@ export const fakeR2 = (
       const object = objects.get(key);
       return object === undefined ? null : meta(key, object);
     },
-    get: async (key: string, options?: { range?: { offset: number; length: number } }) => {
+    get: async (key: string, options?: { range?: R2Range }) => {
       const object = objects.get(key);
       if (object === undefined) return null;
       const all = bytesOf(object);
+      const size = all.byteLength;
       const range = options?.range;
-      const bytes =
-        range === undefined ? all : all.slice(range.offset, range.offset + range.length);
+      if (range === undefined) {
+        return {
+          ...meta(key, object),
+          body: new Blob([all]).stream(),
+          arrayBuffer: async () =>
+            all.buffer.slice(all.byteOffset, all.byteOffset + all.byteLength),
+        };
+      }
+      if ('suffix' in range) {
+        if (size === 0 || !Number.isFinite(range.suffix) || range.suffix <= 0) {
+          throw r2Error('get', 10039, 'The requested range is not satisfiable.');
+        }
+        const start = Math.max(0, size - range.suffix);
+        const bytes = all.slice(start, size);
+        return {
+          ...meta(key, object),
+          range: { offset: start, length: bytes.byteLength },
+          body: new Blob([bytes]).stream(),
+          arrayBuffer: async () =>
+            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+      }
+      const offset = range.offset ?? 0;
+      const length = range.length;
+      if (
+        size === 0 ||
+        !Number.isFinite(offset) ||
+        offset < 0 ||
+        offset >= size ||
+        (length !== undefined && (!Number.isFinite(length) || length <= 0))
+      ) {
+        throw r2Error('get', 10039, 'The requested range is not satisfiable.');
+      }
+      const end = length === undefined ? size : Math.min(size, offset + length);
+      const bytes = all.slice(offset, end);
       return {
         ...meta(key, object),
+        range: { offset, length: bytes.byteLength },
         body: new Blob([bytes]).stream(),
         arrayBuffer: async () =>
           bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),

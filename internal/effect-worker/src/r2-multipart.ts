@@ -51,10 +51,11 @@ export type R2MultipartRefusal = 'no-such-upload' | 'rejected';
 const REJECTED_CODES = new Set([10011, 10025, 10048]);
 const NO_SUCH_UPLOAD = 10024;
 
-const r2ErrorCode = (error: unknown): number | null => {
+/** Extracts R2's 5-digit error code from a binding rejection (`error.code` or trailing `(10039)`). */
+export const r2ErrorCode = (error: unknown): number | null => {
   if (!(error instanceof Error)) return null;
   if ('code' in error && typeof error.code === 'number') return error.code;
-  const match = /\((\d{5})\)\s*$/.exec(error.message);
+  const match = /\((\d{5})\)\s*$/u.exec(error.message);
   return match?.[1] === undefined ? null : Number(match[1]);
 };
 

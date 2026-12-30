@@ -6,7 +6,13 @@ import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
 import * as Layer from 'effect/Layer';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { ErrorContract, jsonBodies, sessionMaySign } from './http';
+import {
+  ErrorContract,
+  jsonBodies,
+  requestPathname,
+  requestSearchParams,
+  sessionMaySign,
+} from './http';
 import { captureLogs, json } from './testing';
 
 const makeHandler = (
@@ -91,6 +97,76 @@ describe('ErrorContract', () => {
       },
     ]);
     expect(JSON.stringify(logs)).not.toContain('secret-magic-link');
+  });
+
+  it('returns 404 without throwing on protocol-relative paths like GET // and GET //example.com/foo', async () => {
+    const { handler, logs } = makeHandler(
+      HttpRouter.add('GET', '/api/ok', HttpServerResponse.empty({ status: 200 })),
+    );
+
+    for (const path of ['//', '//example.com/foo', '//example.com/foo?token=secret']) {
+      expect(await json(await handler(new Request(`https://example.com${path}`)))).toEqual({
+        status: 404,
+        body: {
+          code: 'NotFound',
+          message:
+            'No endpoint matches this method and path. The endpoints are listed at /reference.',
+        },
+      });
+    }
+    expect(logs).toEqual([]);
+  });
+
+  it('logs the protocol-relative pathname without leaking query secrets on HttpServerError', async () => {
+    const { handler, logs } = makeHandler(
+      HttpRouter.add(
+        '*',
+        '*',
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          return yield* new HttpServerError.HttpServerError({
+            reason: new HttpServerError.RequestParseError({
+              request,
+              cause: new Error('malformed'),
+            }),
+          });
+        }),
+      ),
+    );
+
+    const response = await handler(
+      new Request('https://example.com//example.com/foo?token=secret'),
+    );
+    expect(response.status).toBe(500);
+    expect(logs).toEqual([
+      {
+        level: 'Error',
+        message: 'unhandled',
+        annotations: { reason: 'RequestParseError', path: '//example.com/foo' },
+        cause: expect.stringContaining('malformed'),
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain('secret');
+  });
+});
+
+describe('requestPathname & requestSearchParams', () => {
+  it('parses relative, protocol-relative, and absolute URLs without treating // as an authority', () => {
+    expect(requestPathname('//')).toBe('//');
+    expect(requestPathname('//example.com/foo?a=1#hash')).toBe('//example.com/foo');
+    expect(requestPathname('/api/auth/verify?token=secret')).toBe('/api/auth/verify');
+    expect(requestPathname('https://api.example.com//example.com/foo?a=1')).toBe(
+      '//example.com/foo',
+    );
+    expect(requestPathname('http://')).toBe('/http://');
+
+    expect(requestSearchParams('//').toString()).toBe('');
+    expect(
+      requestSearchParams('//example.com/foo?download=clip.mp4&a=1#frag').get('download'),
+    ).toBe('clip.mp4');
+    expect(requestSearchParams('https://api.example.com/items?brandId=br_1').get('brandId')).toBe(
+      'br_1',
+    );
   });
 });
 

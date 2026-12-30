@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { createTestD1 } from './testing';
+import { r2ErrorCode } from './r2-multipart';
+import { createTestD1, fakeR2 } from './testing';
 
 const testD1 = () => {
   const migrationsDir = mkdtempSync(join(tmpdir(), 'test-d1-'));
@@ -134,5 +135,96 @@ describe('createTestD1', () => {
     ).join('\n');
     expect(multiStatementScript.length).toBeGreaterThan(100_000);
     await expect(d1.exec(multiStatementScript)).resolves.toMatchObject({ count: 0 });
+  });
+});
+
+describe('fakeR2 ranged reads', () => {
+  const readText = async (object: R2ObjectBody | null): Promise<string> => {
+    if (object === null) throw new Error('expected R2ObjectBody, got null');
+    return new Response(object.body).text();
+  };
+
+  it('returns null for missing keys regardless of range', async () => {
+    const bucket = fakeR2();
+    expect(await bucket.get('missing')).toBeNull();
+    expect(await bucket.get('missing', { range: { offset: 0, length: 4 } })).toBeNull();
+    expect(await bucket.get('missing', { range: { suffix: 4 } })).toBeNull();
+  });
+
+  it('slices offset+length, offset-only, length-only, and suffix ranges with full object size', async () => {
+    const bucket = fakeR2({
+      clip: { body: '0123456789', contentType: 'video/mp4' },
+    });
+
+    const bounded = await bucket.get('clip', { range: { offset: 2, length: 4 } });
+    expect(bounded?.size).toBe(10);
+    expect(bounded?.range).toEqual({ offset: 2, length: 4 });
+    expect(await readText(bounded)).toBe('2345');
+
+    const clamped = await bucket.get('clip', { range: { offset: 2, length: 999 } });
+    expect(clamped?.size).toBe(10);
+    expect(clamped?.range).toEqual({ offset: 2, length: 8 });
+    expect(await readText(clamped)).toBe('23456789');
+
+    const openEnded = await bucket.get('clip', { range: { offset: 4 } });
+    expect(openEnded?.size).toBe(10);
+    expect(openEnded?.range).toEqual({ offset: 4, length: 6 });
+    expect(await readText(openEnded)).toBe('456789');
+
+    const lengthOnly = await bucket.get('clip', { range: { length: 3 } });
+    expect(lengthOnly?.size).toBe(10);
+    expect(lengthOnly?.range).toEqual({ offset: 0, length: 3 });
+    expect(await readText(lengthOnly)).toBe('012');
+
+    const suffix = await bucket.get('clip', { range: { suffix: 3 } });
+    expect(suffix?.size).toBe(10);
+    expect(suffix?.range).toEqual({ offset: 7, length: 3 });
+    expect(await readText(suffix)).toBe('789');
+
+    const oversizedSuffix = await bucket.get('clip', { range: { suffix: 999 } });
+    expect(oversizedSuffix?.size).toBe(10);
+    expect(oversizedSuffix?.range).toEqual({ offset: 0, length: 10 });
+    expect(await readText(oversizedSuffix)).toBe('0123456789');
+  });
+
+  it('throws R2 error (10039) on unsatisfiable ranges and ranged reads of 0-byte objects', async () => {
+    const bucket = fakeR2({
+      clip: { body: '0123456789', contentType: 'video/mp4' },
+      empty: { body: '', contentType: 'video/mp4' },
+    });
+
+    const expect10039 = async (key: string, range: R2Range) => {
+      try {
+        await bucket.get(key, { range });
+      } catch (error) {
+        expect(r2ErrorCode(error)).toBe(10039);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('(10039)');
+        return;
+      }
+      throw new Error(`expected 10039 for ${key} ${JSON.stringify(range)}`);
+    };
+
+    for (const invalidRange of [
+      { offset: -1 },
+      { offset: 10 },
+      { offset: 20, length: 5 },
+      { offset: 0, length: 0 },
+      { offset: 0, length: -2 },
+      { length: 0 },
+      { suffix: 0 },
+      { suffix: -3 },
+    ] satisfies R2Range[]) {
+      await expect10039('clip', invalidRange);
+    }
+
+    for (const range of [
+      { offset: 0 },
+      { offset: 0, length: 1 },
+      { length: 1 },
+      { suffix: 1 },
+    ] satisfies R2Range[]) {
+      await expect10039('empty', range);
+    }
   });
 });
